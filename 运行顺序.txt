@@ -1,0 +1,26 @@
+# 上传整个 S2S_Precipitation 文件夹，在服务器进入该文件夹后执行。
+# 使用服务器已有的数据目录和 torch118 环境。
+# 2004–2019 训练，2020–2021 验证。2022–2023 整体继续封存。
+
+激活环境
+module load miniforge3/24.1 compilers/cuda/11.8 cudnn/8.4.0.27_cuda11.x
+source activate /home/bingxing2/home/scx7exf/miniconda3/envs/torch118
+
+# 1. 提交单组训练及验证推理，使用 2 张 GPU。
+# 全新目录输出到 results/1，验证推理固定使用第 5000 步权重。
+sbatch submit_model.sh
+
+# 2. 等日志出现 [Complete] model 后，激活环境并生成检验表。
+python verify_rainfall_changes.py
+
+# 需要出图时执行。
+python plot_daily_event_diagnostics.py
+sbatch submit_plot.sh 1
+
+# 回传 results/1/rainfall_verification/、results/1/run.json、slurm_s2s_model_*.out。
+# 失败时回传对应 .err。预测 NC 和模型权重保留在服务器。
+
+# 可选：只做 2023-07-29 至 08-01 暴雨个例展示，使用本次验证推理的同一检查点。
+# 等个例作业出现 [Complete] case inference，再运行画图命令。
+sbatch submit_rainstorm_case.sh
+python plot_rainstorm_process.py

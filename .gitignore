@@ -1,0 +1,30 @@
+__pycache__/
+*.py[cod]
+*.out
+*.err
+
+# 训练、推理和评估产物
+results/
+/daily_event_diagnostics/
+/rainfall_verification/
+/plots/
+/rainstorm_process/
+.venv-check/
+
+
+# 模型权重与大型数据
+*.pt
+*.pth
+*.ckpt
+*.nc
+*.grb
+*.grib
+*.npy
+*.npz
+
+# 根目录中的运行报告和绘图产物
+/run.json
+/validation_selection.json
+/subseasonal_*.csv
+/subseasonal_*.png
+/subseasonal_*.pdf

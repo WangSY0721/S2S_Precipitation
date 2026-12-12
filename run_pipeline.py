@@ -1,0 +1,575 @@
+"""Run independent model, inference, and plotting stages for one experiment."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from data_split_policy import split_metadata
+
+ROOT = Path(__file__).resolve().parent
+PIPELINE_STAGES = ("all", "model", "train", "infer", "plot")
+LOCATION_ABLATIONS = ("legacy_off", "legacy_on", "separate_off", "separate_on")
+
+
+def allocate_run(results):
+    results.mkdir(parents=True, exist_ok=True)
+    number = max((int(p.name) for p in results.iterdir() if p.is_dir() and p.name.isdigit()), default=0) + 1
+    while True:
+        run = results / str(number)
+        try:
+            run.mkdir()
+            return run
+        except FileExistsError:
+            number += 1
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--stage", choices=PIPELINE_STAGES, default="all",
+        help=("all: train+infer+plot; model: train+infer without plotting; "
+              "train/infer/plot: run one explicit stage"))
+    parser.add_argument("--run", type=int, help="Existing run number for infer/plot")
+    parser.add_argument("--devices", type=int, default=2)
+    parser.add_argument("--location-ablation", choices=LOCATION_ABLATIONS,
+                        help="Train one location/intensity ablation and infer with its last trained weights")
+    args = parser.parse_args()
+    if args.devices < 1:
+        parser.error("--devices must be positive")
+    if args.location_ablation:
+        if args.stage not in ("all", "model", "train"):
+            parser.error("--location-ablation is for fresh training")
+        architecture, loss = args.location_ablation.split('_')
+        os.environ.update(S2S_SEPARATE_LOCATION_INTENSITY=str(int(architecture == 'separate')),
+                          S2S_RAIN_REDISTRIBUTION='0',
+                          S2S_DIRECT_EVENT_AMOUNT_ADAPTER=str(int(architecture == 'legacy')),
+                          S2S_DAILY_HEAVY_EVENT_WEIGHT='0.10' if loss == 'on' else '0',
+                          S2S_RISK_BSS_WEIGHT='0', S2S_MODEL_INPUT_CHANNELS='45',
+                          S2S_USE_AUXILIARY_INPUTS='1', S2S_DUAL_DECODER='1',
+                          S2S_WEEKLY_ALLOCATION='1', S2S_LEAD_ADAPTIVE='1',
+                          S2S_PROBABILITY_SCHEMA='subseasonal_direct_event_v1')
+    if args.stage in ("all", "model", "train"):
+        if args.run is not None:
+            parser.error("Training always creates a new run; omit --run")
+        run = allocate_run(ROOT / "results")
+        import config_server as effective_config
+        input_channels = effective_config.model_input_channels
+        auxiliary = input_channels in (39, 40, 42, 43, 44, 45)
+        metadata = {"run": int(run.name), "input_channels": input_channels,
+                    "auxiliary": auxiliary,
+                    "data_split": split_metadata(),
+                    "tp_input_channels": effective_config.tp_input_channels,
+                    "tp_variable_names": (["tp"] if effective_config.tp_input_channels == 11 else []) +
+                                         [f"tp_{i}" for i in range(2, 12)],
+                    "verification_region": "China Natural Earth admin-0 grid-center mask",
+                    "verification_months": [5, 6, 7, 8, 9],
+                    "season_sample_policy": "all D15-D46 target dates in May-September",
+                    "risk_windows": [[14, 21], [21, 28], [28, 35], [35, 42], [42, 46]],
+                    "risk_phase_bins": 53,
+                    "risk_phase_neighbors": 1,
+                    "risk_threshold_spatial_radius": effective_config.risk_threshold_spatial_radius,
+                    "enso_period": "previous December through current February",
+                    "iod_period": "previous September-November",
+                    "iobm_period": "current March-April",
+                    "climate_indices": effective_config.climate_indices_enabled,
+                    "temporal": True,
+                    "event_loss_weight": float(os.environ.get("S2S_EVENT_LOSS_WEIGHT", ".03")),
+                    "weekly_enabled": os.environ.get("S2S_WEEKLY_ENABLED", "0") == "1",
+                    "split_mean": True,
+                    "dual_decoder": os.environ.get("S2S_DUAL_DECODER", "1" if auxiliary else "0") == "1",
+                    "probability_schema": effective_config.probability_schema,
+                    "validation_samples": effective_config.validation_samples,
+                    "freeze_mean_head": os.environ.get("S2S_FREEZE_MEAN_HEAD", "1") == "1",
+                    "member_set_attention_enabled": os.environ.get(
+                        "S2S_MEMBER_SET_ATTENTION", "1") == "1",
+                    "member_attention_heads": int(os.environ.get(
+                        "S2S_MEMBER_ATTENTION_HEADS", "4")),
+                    "circulation_residual_max": float(os.environ.get("S2S_CIRCULATION_RESIDUAL_MAX", ".1")),
+                    "decomposition_loss_weight": float(os.environ.get("S2S_DECOMPOSITION_WEIGHT", ".1")),
+                    "confidence_gate_enabled": os.environ.get("S2S_CONFIDENCE_GATE", "1") == "1",
+                    "confidence_gate_min": float(os.environ.get("S2S_CONFIDENCE_GATE_MIN", ".05")),
+                    "confidence_loss_weight": float(os.environ.get("S2S_CONFIDENCE_LOSS_WEIGHT", ".01")),
+                    "confidence_oracle_temperature": float(os.environ.get(
+                        "S2S_CONFIDENCE_ORACLE_TEMPERATURE", ".002")),
+                    "confidence_oracle_margin": float(os.environ.get(
+                        "S2S_CONFIDENCE_ORACLE_MARGIN", ".0005")),
+                    "occurrence_loss_weight": float(os.environ.get("S2S_OCCURRENCE_LOSS_WEIGHT", ".02")),
+                    "dry_amount_loss_weight": float(os.environ.get(
+                        "S2S_DRY_AMOUNT_LOSS_WEIGHT", ".03")),
+                    "wet_intensity_loss_weight": float(os.environ.get("S2S_WET_INTENSITY_LOSS_WEIGHT", ".03")),
+                    "false_alarm_weight": float(os.environ.get("S2S_FALSE_ALARM_WEIGHT", ".70")),
+                    "baseline_regret_loss_weight": float(os.environ.get(
+                        "S2S_BASELINE_REGRET_WEIGHT", ".03")),
+                    "baseline_regret_margin": float(os.environ.get(
+                        "S2S_BASELINE_REGRET_MARGIN", ".0005")),
+                    "baseline_regret_temperature": float(os.environ.get(
+                        "S2S_BASELINE_REGRET_TEMPERATURE", ".002")),
+                    "weekly_loss_weight": float(os.environ.get("S2S_WEEKLY_LOSS_WEIGHT", ".01")),
+                    "weekly_csi5_loss_weight": float(os.environ.get(
+                        "S2S_WEEKLY_CSI5_LOSS_WEIGHT", "0")),
+                    "weekly_fss_loss_weight": float(os.environ.get(
+                        "S2S_WEEKLY_FSS_LOSS_WEIGHT", "0")),
+                    "weekly_tail_loss_weight": float(os.environ.get(
+                        "S2S_WEEKLY_TAIL_LOSS_WEIGHT", "0")),
+                    "physical_event_objective": "soft_csi"}
+        # Persist the resolved config, not a second set of stale launcher defaults.
+        for key in tuple(metadata):
+            if hasattr(effective_config, key):
+                metadata[key] = getattr(effective_config, key)
+        metadata['effective_environment'] = {
+            'S2S_PROBABILITY_SCHEMA': str(effective_config.probability_schema),
+            'S2S_WEEKLY_ALLOCATION': str(int(effective_config.weekly_allocation_enabled)),
+            'S2S_WEEKLY_OBJECTIVE': str(int(effective_config.weekly_objective_enabled)),
+            'S2S_USE_TP_LOSS': str(int(effective_config.use_tp_loss)),
+            'S2S_OCCURRENCE_RESIDUAL_GATE': str(int(effective_config.occurrence_residual_gate_enabled)),
+            'S2S_MEMBER_SET_ATTENTION': str(int(effective_config.member_set_attention_enabled)),
+            'S2S_MEMBER_ATTENTION_HEADS': str(effective_config.member_attention_heads),
+            'S2S_CONFIDENCE_ORACLE_TEMPERATURE': str(effective_config.confidence_oracle_temperature),
+            'S2S_CONFIDENCE_ORACLE_MARGIN': str(effective_config.confidence_oracle_margin),
+            'S2S_OCCURRENCE_GATE_POWER': str(effective_config.occurrence_gate_power),
+            'S2S_OCCURRENCE_LOSS_WEIGHT': str(effective_config.occurrence_loss_weight),
+            'S2S_DRY_AMOUNT_LOSS_WEIGHT': str(effective_config.dry_amount_loss_weight),
+            'S2S_FALSE_ALARM_WEIGHT': str(effective_config.false_alarm_weight),
+            'S2S_BASELINE_REGRET_WEIGHT': str(effective_config.baseline_regret_loss_weight),
+            'S2S_BASELINE_REGRET_MARGIN': str(effective_config.baseline_regret_margin),
+            'S2S_BASELINE_REGRET_TEMPERATURE': str(effective_config.baseline_regret_temperature),
+            'S2S_HEAVY_WET_MULTIPLIER': str(effective_config.heavy_wet_multiplier),
+            'S2S_WEEKLY_CSI5_LOSS_WEIGHT': str(effective_config.weekly_csi5_loss_weight),
+            'S2S_WEEKLY_FSS_LOSS_WEIGHT': str(effective_config.weekly_fss_loss_weight),
+            'S2S_WEEKLY_TAIL_LOSS_WEIGHT': str(effective_config.weekly_tail_loss_weight),
+            'S2S_EVENT_CONDITIONED_ALLOCATION': str(int(
+                effective_config.event_conditioned_allocation_enabled)),
+            'S2S_OCCURRENCE_LOG_WEIGHT_SCALE': str(effective_config.occurrence_log_weight_scale),
+            'S2S_HEAVY_LOG_WEIGHT_SCALE': str(effective_config.heavy_log_weight_scale),
+            'S2S_EVENT_BIRTH_SCORE_MAX_MM': str(effective_config.event_birth_score_max_mm),
+            'S2S_HURDLE_TAIL_ALLOCATION': str(int(
+                effective_config.hurdle_tail_allocation_enabled)),
+            'S2S_SUPPORT_SHRINK_MAX_MM': str(effective_config.support_shrink_max_mm),
+            'S2S_TAIL_CONCENTRATION_SCALE': str(effective_config.tail_concentration_scale),
+            'S2S_LEAD_CORRECTION_GATING': str(int(
+                effective_config.lead_correction_gating_enabled)),
+            'S2S_SUPPORT_FRACTION_LOSS_WEIGHT': str(
+                effective_config.support_fraction_loss_weight),
+            'S2S_DAILY_TAIL_MASS_LOSS_WEIGHT': str(
+                effective_config.daily_tail_mass_loss_weight),
+            'S2S_LEAD_ADAPTIVE': str(int(effective_config.lead_adaptive_enabled)),
+            'S2S_RISK_THRESHOLD_SAMPLES': str(effective_config.risk_threshold_training_samples),
+            'S2S_RISK_THRESHOLD_SPATIAL_RADIUS': str(
+                effective_config.risk_threshold_spatial_radius),
+            'S2S_DAILY_AUXILIARY_WEIGHT': str(effective_config.daily_auxiliary_loss_weight),
+            'S2S_SUBSEASONAL_AMOUNT_WEIGHT': str(effective_config.subseasonal_amount_loss_weight),
+            'S2S_SEPARATE_LOCATION_INTENSITY': str(int(effective_config.separate_location_intensity)),
+            'S2S_RAIN_REDISTRIBUTION': str(int(effective_config.rain_redistribution_enabled)),
+            'S2S_DIRECT_EVENT_AMOUNT_ADAPTER': str(int(
+                effective_config.direct_event_amount_adapter_enabled)),
+            'S2S_DAILY_HEAVY_EVENT_WEIGHT': str(effective_config.daily_heavy_event_loss_weight),
+            'S2S_SUBSEASONAL_BIAS_WEIGHT': str(
+                effective_config.subseasonal_bias_loss_weight),
+            'S2S_SUBSEASONAL_BIAS_SCALE_MM': str(
+                effective_config.subseasonal_bias_loss_scale_mm),
+            'S2S_SUBSEASONAL_LOCAL_REGRET_WEIGHT': str(
+                effective_config.subseasonal_local_regret_weight),
+            'S2S_SUBSEASONAL_LOCAL_REGRET_MARGIN_MM_DAY': str(
+                effective_config.subseasonal_local_regret_margin_mm_day),
+            'S2S_SUBSEASONAL_WET_FRACTION_WEIGHT': str(
+                effective_config.subseasonal_wet_fraction_loss_weight),
+            'S2S_SUBSEASONAL_WET_AMOUNT_WEIGHT': str(
+                effective_config.subseasonal_wet_amount_loss_weight),
+            'S2S_SUBSEASONAL_OCCURRENCE_WEIGHT': str(
+                effective_config.subseasonal_occurrence_loss_weight),
+            'S2S_SUBSEASONAL_FSS_WEIGHT': str(
+                effective_config.subseasonal_fss_loss_weight),
+            'S2S_SUBSEASONAL_PROBABILITY_WEIGHT': str(
+                effective_config.subseasonal_probability_loss_weight),
+            'S2S_MEMBER_CRPS_WEIGHT': str(
+                effective_config.member_crps_loss_weight),
+            'S2S_MEMBER_PROBABILITY_BANDWIDTH_MM': str(
+                effective_config.member_probability_bandwidth_mm),
+            'S2S_MEMBER_PROBABILITY_SPREAD_FRACTION': str(
+                effective_config.member_probability_spread_fraction),
+            'S2S_SUBSEASONAL_STRONG_AMOUNT_WEIGHT': str(
+                effective_config.subseasonal_strong_amount_loss_weight),
+            'S2S_SUBSEASONAL_INTENSITY_WEIGHT': str(
+                effective_config.subseasonal_intensity_loss_weight),
+            'S2S_RISK_LOG_LOSS_WEIGHT': str(effective_config.risk_log_loss_weight),
+            'S2S_RISK_BSS_WEIGHT': str(effective_config.risk_bss_loss_weight),
+            'S2S_RISK_RANK_LOSS_WEIGHT': str(effective_config.risk_rank_loss_weight),
+            'S2S_RISK_RANK_PRESERVING_CALIBRATION': str(int(
+                effective_config.risk_rank_preserving_calibration)),
+            'S2S_RISK_WINDOW_SPECIFIC_CALIBRATION': str(int(
+                effective_config.risk_window_specific_calibration)),
+            'S2S_RISK_RANK_RESIDUAL_MAX': str(
+                effective_config.risk_rank_residual_max),
+            'S2S_RISK_CALIBRATION_WINDOW_SHRINKAGE_WEIGHT': str(
+                effective_config.risk_calibration_window_shrinkage_weight),
+            'S2S_STATISTICAL_PROBABILITY_CALIBRATION': str(int(
+                effective_config.statistical_probability_calibration_enabled)),
+            'S2S_RISK_STATISTICAL_CALIBRATION_SAMPLES': str(
+                effective_config.risk_statistical_calibration_samples),
+            'S2S_RISK_STATISTICAL_MINIMUM_SPREAD_RATIO': str(
+                effective_config.risk_statistical_minimum_spread_ratio),
+            'S2S_RISK_BACKBONE_GRADIENT_SCALE': str(
+                effective_config.risk_backbone_gradient_scale),
+            'S2S_RISK_MINIMUM_GATE': str(effective_config.risk_minimum_gate),
+            'S2S_RISK_SPATIAL_RESIDUAL_MAX': str(
+                effective_config.risk_spatial_residual_max),
+            'S2S_RISK_SPREAD_WEIGHT': str(effective_config.risk_spread_loss_weight),
+            'S2S_RISK_MINIMUM_SPREAD_RATIO': str(
+                effective_config.risk_minimum_spread_ratio),
+            'S2S_RISK_SPREAD_SKILL_TEMPERATURE': str(
+                effective_config.risk_spread_skill_temperature),
+            'S2S_RISK_KERNEL_DRESSING': str(int(
+                effective_config.risk_kernel_dressing)),
+            'S2S_RISK_KERNEL_BANDWIDTH_FRACTION': str(
+                effective_config.risk_kernel_bandwidth_fraction),
+            'S2S_RISK_KERNEL_MIN_BANDWIDTH_MM': str(
+                effective_config.risk_kernel_min_bandwidth_mm),
+            'S2S_ORDINAL_DISTRIBUTION': str(int(
+                effective_config.ordinal_distribution_enabled)),
+            'S2S_RISK_MULTICLASS_LOG_WEIGHT': str(
+                effective_config.risk_multiclass_log_loss_weight),
+            'S2S_CONDITIONAL_AMOUNT_OBSERVATION_WEIGHT': str(
+                effective_config.conditional_amount_observation_weight),
+            'S2S_CONDITIONAL_AMOUNT_MAX_ADJUSTMENT_MM': str(
+                effective_config.conditional_amount_max_adjustment_mm),
+            'S2S_AMOUNT_BIAS_CALIBRATION': str(int(
+                effective_config.amount_bias_calibration_enabled)),
+            'S2S_AMOUNT_BIAS_CALIBRATION_SAMPLES': str(
+                effective_config.amount_bias_calibration_samples),
+            'S2S_AMOUNT_BIAS_CALIBRATION_MAX_ABS_MM': str(
+                effective_config.amount_bias_calibration_max_abs_mm),
+            'S2S_WEEKLY_BIAS_ANCHOR': str(int(
+                effective_config.weekly_bias_anchor_enabled)),
+            'S2S_REGIONAL_MEAN_CHANGE_LIMIT_MM': str(
+                effective_config.regional_mean_change_limit_mm),
+        }
+        metadata['weekly_allocation_enabled'] = effective_config.weekly_allocation_enabled
+        metadata['lead_adaptive_enabled'] = effective_config.lead_adaptive_enabled
+        metadata['risk_threshold_training_samples'] = effective_config.risk_threshold_training_samples
+        metadata['risk_threshold_spatial_radius'] = effective_config.risk_threshold_spatial_radius
+        metadata['daily_auxiliary_loss_weight'] = effective_config.daily_auxiliary_loss_weight
+        metadata['subseasonal_amount_loss_weight'] = effective_config.subseasonal_amount_loss_weight
+        metadata['subseasonal_bias_loss_weight'] = effective_config.subseasonal_bias_loss_weight
+        metadata['subseasonal_bias_loss_scale_mm'] = effective_config.subseasonal_bias_loss_scale_mm
+        metadata['subseasonal_local_regret_weight'] = effective_config.subseasonal_local_regret_weight
+        metadata['subseasonal_local_regret_margin_mm_day'] = effective_config.subseasonal_local_regret_margin_mm_day
+        metadata['subseasonal_wet_fraction_loss_weight'] = (
+            effective_config.subseasonal_wet_fraction_loss_weight)
+        metadata['subseasonal_wet_amount_loss_weight'] = (
+            effective_config.subseasonal_wet_amount_loss_weight)
+        metadata['subseasonal_occurrence_loss_weight'] = (
+            effective_config.subseasonal_occurrence_loss_weight)
+        metadata['subseasonal_fss_loss_weight'] = (
+            effective_config.subseasonal_fss_loss_weight)
+        metadata['subseasonal_strong_csi_loss_weight'] = (
+            effective_config.subseasonal_strong_csi_loss_weight)
+        metadata['direct_event_amount_adapter_enabled'] = (
+            effective_config.direct_event_amount_adapter_enabled)
+        metadata['separate_location_intensity'] = effective_config.separate_location_intensity
+        metadata['rain_redistribution_enabled'] = effective_config.rain_redistribution_enabled
+        if effective_config.rain_redistribution_enabled:
+            metadata['training_steps'] = effective_config.n_step
+            metadata['inference_checkpoint'] = 'last_trained.pt'
+        metadata['daily_heavy_event_loss_weight'] = effective_config.daily_heavy_event_loss_weight
+        metadata['direct_event_amount_adapter_max_mm'] = (
+            effective_config.direct_event_amount_adapter_max_mm)
+        metadata['subseasonal_probability_loss_weight'] = (
+            effective_config.subseasonal_probability_loss_weight)
+        metadata['member_crps_loss_weight'] = effective_config.member_crps_loss_weight
+        metadata['member_probability_bandwidth_mm'] = (
+            effective_config.member_probability_bandwidth_mm)
+        metadata['member_probability_spread_fraction'] = (
+            effective_config.member_probability_spread_fraction)
+        metadata['subseasonal_strong_amount_loss_weight'] = (
+            effective_config.subseasonal_strong_amount_loss_weight)
+        metadata['primary_event_quantiles'] = (
+            ['P90', 'P95'] if (effective_config.member_correction_enabled
+                             or effective_config.direct_event_enabled) else [])
+        metadata['subseasonal_intensity_loss_weight'] = (
+            effective_config.subseasonal_intensity_loss_weight)
+        metadata['risk_log_loss_weight'] = effective_config.risk_log_loss_weight
+        metadata['risk_bss_loss_weight'] = effective_config.risk_bss_loss_weight
+        metadata['risk_bss_loss_definition'] = (
+            'P80_per_window_climatology_0.20_clipped_at_minus_1')
+        metadata['risk_bss_window_weights'] = [1.0, 1.0, 1.0, 1.0, 0.25]
+        metadata['risk_rank_loss_weight'] = effective_config.risk_rank_loss_weight
+        metadata['risk_quantile_loss_weights'] = list(
+            effective_config.risk_quantile_loss_weights)
+        metadata['risk_rank_preserving_calibration'] = (
+            effective_config.risk_rank_preserving_calibration)
+        metadata['risk_window_specific_calibration'] = (
+            effective_config.risk_window_specific_calibration)
+        metadata['risk_rank_residual_enabled'] = (
+            effective_config.risk_rank_residual_enabled)
+        metadata['risk_rank_residual_max'] = (
+            effective_config.risk_rank_residual_max)
+        metadata['risk_calibration_window_shrinkage_weight'] = (
+            effective_config.risk_calibration_window_shrinkage_weight)
+        metadata['statistical_probability_calibration_enabled'] = (
+            effective_config.statistical_probability_calibration_enabled)
+        metadata['risk_statistical_calibration_samples'] = (
+            effective_config.risk_statistical_calibration_samples)
+        metadata['risk_statistical_minimum_spread_ratio'] = (
+            effective_config.risk_statistical_minimum_spread_ratio)
+        metadata['risk_backbone_gradient_scale'] = effective_config.risk_backbone_gradient_scale
+        metadata['risk_minimum_gate'] = effective_config.risk_minimum_gate
+        metadata['risk_spatial_residual_max'] = (
+            effective_config.risk_spatial_residual_max)
+        metadata['risk_spread_loss_weight'] = effective_config.risk_spread_loss_weight
+        metadata['risk_minimum_spread_ratio'] = effective_config.risk_minimum_spread_ratio
+        metadata['risk_spread_skill_temperature'] = (
+            effective_config.risk_spread_skill_temperature)
+        metadata['risk_kernel_dressing'] = effective_config.risk_kernel_dressing
+        metadata['risk_kernel_bandwidth_fraction'] = (
+            effective_config.risk_kernel_bandwidth_fraction)
+        metadata['risk_kernel_min_bandwidth_mm'] = (
+            effective_config.risk_kernel_min_bandwidth_mm)
+        metadata['ordinal_distribution_enabled'] = (
+            effective_config.ordinal_distribution_enabled)
+        metadata['dynamical_distribution_enabled'] = (
+            effective_config.dynamical_distribution_enabled)
+        metadata['risk_multiclass_log_loss_weight'] = (
+            effective_config.risk_multiclass_log_loss_weight)
+        metadata['conditional_amount_observation_weight'] = (
+            effective_config.conditional_amount_observation_weight)
+        metadata['conditional_amount_max_adjustment_mm'] = (
+            effective_config.conditional_amount_max_adjustment_mm)
+        metadata['amount_bias_calibration_enabled'] = (
+            effective_config.amount_bias_calibration_enabled)
+        metadata['amount_bias_calibration_samples'] = (
+            effective_config.amount_bias_calibration_samples)
+        metadata['amount_bias_calibration_max_abs_mm'] = (
+            effective_config.amount_bias_calibration_max_abs_mm)
+        metadata['weekly_conditioning_enabled'] = effective_config.weekly_conditioning_enabled
+        metadata['allocation_reweighting_enabled'] = effective_config.allocation_reweighting_enabled
+        metadata['allocation_support_preserving_enabled'] = (
+            effective_config.allocation_support_preserving_enabled)
+        metadata['event_conditioned_allocation_enabled'] = (
+            effective_config.event_conditioned_allocation_enabled)
+        metadata['occurrence_log_weight_scale'] = effective_config.occurrence_log_weight_scale
+        metadata['heavy_log_weight_scale'] = effective_config.heavy_log_weight_scale
+        metadata['event_birth_score_max_mm'] = effective_config.event_birth_score_max_mm
+        metadata['hurdle_tail_allocation_enabled'] = effective_config.hurdle_tail_allocation_enabled
+        metadata['support_shrink_max_mm'] = effective_config.support_shrink_max_mm
+        metadata['tail_concentration_scale'] = effective_config.tail_concentration_scale
+        metadata['lead_correction_gating_enabled'] = effective_config.lead_correction_gating_enabled
+        metadata['lead_correction_days'] = effective_config.lead_correction_days
+        metadata['lead_correction_strengths'] = effective_config.lead_correction_strengths
+        metadata['target_schema'] = effective_config.target_schema
+        metadata['probability_schema'] = effective_config.probability_schema
+        metadata['statistical_baseline_enabled'] = effective_config.statistical_baseline_enabled
+        metadata['support_fraction_loss_weight'] = effective_config.support_fraction_loss_weight
+        metadata['daily_tail_mass_loss_weight'] = effective_config.daily_tail_mass_loss_weight
+        metadata['weekly_bias_anchor_enabled'] = effective_config.weekly_bias_anchor_enabled
+        metadata['regional_mean_change_limit_mm'] = effective_config.regional_mean_change_limit_mm
+        metadata['allocation_stability_loss_weight'] = effective_config.allocation_stability_loss_weight
+        metadata['weekly_objective_enabled'] = effective_config.weekly_objective_enabled
+        if args.location_ablation:
+            metadata.update(location_ablation=args.location_ablation,
+                            location_ablation_batch=os.environ.get(
+                                'S2S_LOCATION_ABLATION_BATCH', os.environ.get('SLURM_ARRAY_JOB_ID', 'manual')),
+                            training_steps=effective_config.n_step,
+                            seed=42)
+        (run / "run.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    else:
+        if args.run is None or args.run < 1:
+            parser.error("infer/plot requires --run NUMBER")
+        run = ROOT / "results" / str(args.run)
+        metadata = json.loads((run / "run.json").read_text(encoding="utf-8"))
+    env = dict(os.environ)
+    env.update(S2S_PROJECT_ROOT=str(ROOT), S2S_RUN_NUMBER=run.name,
+               S2S_MODEL_INPUT_CHANNELS=str(metadata["input_channels"]),
+               S2S_USE_AUXILIARY_INPUTS=str(int(metadata["auxiliary"])),
+               S2S_TEMPORAL_ENABLED="1", S2S_FORECAST_LEAD_TIME="46",
+               S2S_UNIFORM_LEAD_TIME_WEIGHT="1", S2S_USE_TP_LOSS="1",
+               S2S_EVENT_LOSS_WEIGHT=str(metadata["event_loss_weight"]))
+    env["S2S_WEEKLY_ENABLED"] = str(int(metadata.get("weekly_enabled", False)))
+    env["S2S_LEAD_ADAPTIVE"] = str(int(metadata.get("lead_adaptive_enabled", False)))
+    env["S2S_RISK_RANK_PRESERVING_CALIBRATION"] = str(int(
+        metadata.get("risk_rank_preserving_calibration", False)))
+    env["S2S_DYNAMICAL_DISTRIBUTION"] = str(int(
+        metadata.get("dynamical_distribution_enabled", False)))
+    env["S2S_PROBABILITY_SCHEMA"] = str(
+        metadata.get("probability_schema", "subseasonal_rank_preserving_v4"))
+    env["S2S_RISK_WINDOW_SPECIFIC_CALIBRATION"] = str(int(
+        metadata.get("risk_window_specific_calibration", False)))
+    env["S2S_RISK_RANK_RESIDUAL_MAX"] = str(
+        metadata.get("risk_rank_residual_max", 0.0))
+    env["S2S_RISK_CALIBRATION_WINDOW_SHRINKAGE_WEIGHT"] = str(
+        metadata.get("risk_calibration_window_shrinkage_weight", .05))
+    env["S2S_STATISTICAL_PROBABILITY_CALIBRATION"] = str(int(
+        metadata.get("statistical_probability_calibration_enabled", False)))
+    env["S2S_RISK_STATISTICAL_CALIBRATION_SAMPLES"] = str(
+        metadata.get("risk_statistical_calibration_samples", 0))
+    env["S2S_RISK_STATISTICAL_MINIMUM_SPREAD_RATIO"] = str(
+        metadata.get("risk_statistical_minimum_spread_ratio", .70))
+    env["S2S_DUAL_DECODER"] = str(int(metadata.get("dual_decoder", False)))
+    env["S2S_FREEZE_MEAN_HEAD"] = str(int(metadata.get("freeze_mean_head", False)))
+    env["S2S_CIRCULATION_RESIDUAL_MAX"] = str(metadata.get("circulation_residual_max", .1))
+    env["S2S_DECOMPOSITION_WEIGHT"] = str(metadata.get("decomposition_loss_weight", .1))
+    env["S2S_CONFIDENCE_GATE"] = str(int(metadata.get("confidence_gate_enabled", True)))
+    env["S2S_CONFIDENCE_GATE_MIN"] = str(metadata.get("confidence_gate_min", .05))
+    env["S2S_CONFIDENCE_LOSS_WEIGHT"] = str(metadata.get("confidence_loss_weight", .01))
+    env["S2S_OCCURRENCE_LOSS_WEIGHT"] = str(metadata.get("occurrence_loss_weight", .02))
+    env["S2S_DRY_AMOUNT_LOSS_WEIGHT"] = str(metadata.get("dry_amount_loss_weight", .03))
+    env["S2S_WET_INTENSITY_LOSS_WEIGHT"] = str(metadata.get("wet_intensity_loss_weight", .02))
+    env["S2S_FALSE_ALARM_WEIGHT"] = str(metadata.get("false_alarm_weight", .70))
+    env["S2S_WEEKLY_LOSS_WEIGHT"] = str(metadata.get("weekly_loss_weight", .01))
+    env["S2S_WEEKLY_CSI5_LOSS_WEIGHT"] = str(metadata.get("weekly_csi5_loss_weight", 0.0))
+    env["S2S_WEEKLY_FSS_LOSS_WEIGHT"] = str(metadata.get("weekly_fss_loss_weight", 0.0))
+    env["S2S_WEEKLY_TAIL_LOSS_WEIGHT"] = str(metadata.get("weekly_tail_loss_weight", 0.0))
+    env["S2S_EVENT_CONDITIONED_ALLOCATION"] = str(int(
+        metadata.get("event_conditioned_allocation_enabled", False)))
+    env["S2S_OCCURRENCE_LOG_WEIGHT_SCALE"] = str(
+        metadata.get("occurrence_log_weight_scale", 2.0))
+    env["S2S_HEAVY_LOG_WEIGHT_SCALE"] = str(metadata.get("heavy_log_weight_scale", .75))
+    env["S2S_EVENT_BIRTH_SCORE_MAX_MM"] = str(metadata.get("event_birth_score_max_mm", .15))
+    env["S2S_HURDLE_TAIL_ALLOCATION"] = str(int(
+        metadata.get("hurdle_tail_allocation_enabled", False)))
+    env["S2S_SUPPORT_SHRINK_MAX_MM"] = str(metadata.get("support_shrink_max_mm", .5))
+    env["S2S_TAIL_CONCENTRATION_SCALE"] = str(metadata.get("tail_concentration_scale", 1.0))
+    env["S2S_LEAD_CORRECTION_GATING"] = str(int(
+        metadata.get("lead_correction_gating_enabled", False)))
+    env["S2S_SUPPORT_FRACTION_LOSS_WEIGHT"] = str(
+        metadata.get("support_fraction_loss_weight", 0.0))
+    env["S2S_DAILY_TAIL_MASS_LOSS_WEIGHT"] = str(
+        metadata.get("daily_tail_mass_loss_weight", 0.0))
+    env["S2S_DAILY_AUXILIARY_WEIGHT"] = str(
+        metadata.get("daily_auxiliary_loss_weight", .05))
+    env["S2S_SUBSEASONAL_AMOUNT_WEIGHT"] = str(
+        metadata.get("subseasonal_amount_loss_weight", .2))
+    env["S2S_SUBSEASONAL_BIAS_WEIGHT"] = str(
+        metadata.get("subseasonal_bias_loss_weight", 0.0))
+    env["S2S_SUBSEASONAL_BIAS_SCALE_MM"] = str(
+        metadata.get("subseasonal_bias_loss_scale_mm", 5.0))
+    env["S2S_SUBSEASONAL_LOCAL_REGRET_WEIGHT"] = str(
+        metadata.get("subseasonal_local_regret_weight", 0.0))
+    env["S2S_SUBSEASONAL_LOCAL_REGRET_MARGIN_MM_DAY"] = str(
+        metadata.get("subseasonal_local_regret_margin_mm_day", .25))
+    env["S2S_SUBSEASONAL_WET_FRACTION_WEIGHT"] = str(
+        metadata.get("subseasonal_wet_fraction_loss_weight", 0.0))
+    env["S2S_SUBSEASONAL_WET_AMOUNT_WEIGHT"] = str(
+        metadata.get("subseasonal_wet_amount_loss_weight", 0.0))
+    env["S2S_SUBSEASONAL_OCCURRENCE_WEIGHT"] = str(
+        metadata.get("subseasonal_occurrence_loss_weight", 0.0))
+    env["S2S_SUBSEASONAL_FSS_WEIGHT"] = str(
+        metadata.get("subseasonal_fss_loss_weight", 0.0))
+    env["S2S_SUBSEASONAL_PROBABILITY_WEIGHT"] = str(
+        metadata.get("subseasonal_probability_loss_weight", .2))
+    env["S2S_MEMBER_CRPS_WEIGHT"] = str(
+        metadata.get("member_crps_loss_weight", .05))
+    env["S2S_MEMBER_PROBABILITY_BANDWIDTH_MM"] = str(
+        metadata.get("member_probability_bandwidth_mm", 1.0))
+    env["S2S_MEMBER_PROBABILITY_SPREAD_FRACTION"] = str(
+        metadata.get("member_probability_spread_fraction", .15))
+    env["S2S_SUBSEASONAL_STRONG_AMOUNT_WEIGHT"] = str(
+        metadata.get("subseasonal_strong_amount_loss_weight", 0.0))
+    env["S2S_SUBSEASONAL_INTENSITY_WEIGHT"] = str(
+        metadata.get("subseasonal_intensity_loss_weight", .05))
+    env["S2S_RISK_LOG_LOSS_WEIGHT"] = str(
+        metadata.get("risk_log_loss_weight", .05))
+    env["S2S_RISK_BSS_WEIGHT"] = str(
+        metadata.get("risk_bss_loss_weight", 0.0))
+    env["S2S_RISK_RANK_LOSS_WEIGHT"] = str(
+        metadata.get("risk_rank_loss_weight", .05))
+    env["S2S_RISK_BACKBONE_GRADIENT_SCALE"] = str(
+        metadata.get("risk_backbone_gradient_scale", .05))
+    env["S2S_RISK_MINIMUM_GATE"] = str(metadata.get("risk_minimum_gate", .35))
+    env["S2S_RISK_SPATIAL_RESIDUAL_MAX"] = str(
+        metadata.get("risk_spatial_residual_max", .20))
+    env["S2S_RISK_SPREAD_WEIGHT"] = str(
+        metadata.get("risk_spread_loss_weight", 0.0))
+    env["S2S_RISK_MINIMUM_SPREAD_RATIO"] = str(
+        metadata.get("risk_minimum_spread_ratio", .30))
+    env["S2S_RISK_SPREAD_SKILL_TEMPERATURE"] = str(
+        metadata.get("risk_spread_skill_temperature", .005))
+    env["S2S_RISK_KERNEL_DRESSING"] = str(int(
+        metadata.get("risk_kernel_dressing", False)))
+    env["S2S_RISK_KERNEL_BANDWIDTH_FRACTION"] = str(
+        metadata.get("risk_kernel_bandwidth_fraction", .15))
+    env["S2S_RISK_KERNEL_MIN_BANDWIDTH_MM"] = str(
+        metadata.get("risk_kernel_min_bandwidth_mm", .5))
+    env["S2S_ORDINAL_DISTRIBUTION"] = str(int(
+        metadata.get("ordinal_distribution_enabled", False)))
+    env["S2S_RISK_MULTICLASS_LOG_WEIGHT"] = str(
+        metadata.get("risk_multiclass_log_loss_weight", .25))
+    env["S2S_CONDITIONAL_AMOUNT_OBSERVATION_WEIGHT"] = str(
+        metadata.get("conditional_amount_observation_weight", .05))
+    env["S2S_CONDITIONAL_AMOUNT_MAX_ADJUSTMENT_MM"] = str(
+        metadata.get("conditional_amount_max_adjustment_mm", 8.0))
+    env["S2S_AMOUNT_BIAS_CALIBRATION"] = str(int(
+        metadata.get("amount_bias_calibration_enabled", False)))
+    env["S2S_AMOUNT_BIAS_CALIBRATION_SAMPLES"] = str(
+        metadata.get("amount_bias_calibration_samples", 72))
+    env["S2S_AMOUNT_BIAS_CALIBRATION_MAX_ABS_MM"] = str(
+        metadata.get("amount_bias_calibration_max_abs_mm", 4.0))
+    env["S2S_WEEKLY_BIAS_ANCHOR"] = str(int(
+        metadata.get("weekly_bias_anchor_enabled", False)))
+    env["S2S_REGIONAL_MEAN_CHANGE_LIMIT_MM"] = str(
+        metadata.get("regional_mean_change_limit_mm", .10))
+    env.update(metadata.get('effective_environment', {}))
+    ablation = metadata.get('location_ablation')
+    checkpoint = run / "models" / metadata.get(
+        'inference_checkpoint', 'last_trained.pt' if ablation else 'best_candidate.pt')
+    nc_file = run / "predictions" / "global_corrected.nc"
+    env.update(S2S_MODEL_CHECKPOINT=str(checkpoint), S2S_NC_OUTPUT_DIR=str(nc_file.parent))
+    if ablation or metadata.get('rain_redistribution_enabled'):
+        env.update(S2S_INFERENCE_SPLIT='test', S2S_LOCATION_DIAGNOSTICS='1')
+
+    def execute(*command):
+        print("[Run]", sys.executable, *command, flush=True)
+        subprocess.run([sys.executable, *command], cwd=ROOT, env=env, check=True)
+
+    print(f"[Pipeline] run={run}; channels={metadata['input_channels']}; stage={args.stage}", flush=True)
+    if args.stage in ("all", "model", "train"):
+        execute("check_data_split.py")
+        execute("check_pipeline.py")
+        execute("check_aux_reader.py")
+        execute("check_climate_indices.py")
+        execute("check_validation_policy.py")
+        execute("check_risk_summary.py")
+        execute("check_validation_metrics.py")
+        execute("check_groupnorm.py")
+        execute("check_temporal_unet.py")
+        execute("check_weekly_allocation.py")
+        execute("check_lead_adaptive.py")
+        execute("check_member_correction.py")
+        execute("check_direct_event_head.py")
+        execute("check_weekly_rain_adapter.py")
+        execute("check_truth_regrid.py")
+        execute("check_multiscale.py")
+        execute("train_multivar.py", "--ndevice", str(args.devices))
+        if not checkpoint.is_file():
+            raise FileNotFoundError(checkpoint)
+    if args.stage in ("all", "model", "infer"):
+        if not checkpoint.is_file() or not (checkpoint.parent / "normalization_params.npz").is_file():
+            raise FileNotFoundError("Training checkpoint/normalization missing")
+        nc_file.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix='.infer-', dir=nc_file.parent) as pending:
+            env['S2S_NC_OUTPUT_DIR'] = pending
+            execute("infer_multivar.py")
+            (Path(pending) / nc_file.name).replace(nc_file)
+        env['S2S_NC_OUTPUT_DIR'] = str(nc_file.parent)
+    if args.stage in ("all", "plot"):
+        if not nc_file.is_file():
+            raise FileNotFoundError(nc_file)
+        execute("check_plot_csv.py")
+        competition_args = ["competition_metrics.py", str(nc_file),
+                            "--output-dir", str(run / "plots")]
+        reference_npz = env.get("S2S_COMPETITION_REFERENCE_NPZ")
+        if reference_npz:
+            competition_args.extend(("--reference-npz", reference_npz))
+        execute(*competition_args)
+        if metadata.get("lead_adaptive_enabled", False):
+            execute("plot_lead_adaptive_metrics.py", str(nc_file),
+                    "--output-dir", str(run / "plots"))
+        else:
+            execute("plot_metrics_by_lead_time.py", str(nc_file),
+                    "--output_dir", str(run / "plots"), "--max_days", "46")
+    print(f"[Complete] {args.stage}: {run}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
