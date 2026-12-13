@@ -22,6 +22,7 @@ import config_server as config
 from modules.lead_adaptive import RISK_QUANTILES, RISK_WINDOWS, RISK_CATEGORY_COUNT
 from modules.deterministic_correction import DeterministicCorrection
 from data.china_mask import china_mask
+from data.rainfall_postprocess import POSTPROCESS_VERSION, apply_25mm_postprocessing
 from data.transposed_collate import precipitation_collate_fn
 from data.load_dataset_multivar import load_multivar_dataset as load_dataset
 from data.temperature_verification import (
@@ -95,10 +96,28 @@ def main():
     if inference_split not in {"train", "test"}:
         raise ValueError("S2S_INFERENCE_SPLIT must be 'train' or 'test'")
     inference_dataset = train_dataset if inference_split == "train" else val_dataset
+    postprocess = os.environ.get('S2S_INFERENCE_POSTPROCESS_25MM') == '1'
     redistributor = getattr(model, 'rain_redistributor', None)
     location_decoder = redistributor or getattr(model.simple_unet, 'location_intensity', None)
-    capture_location = (os.environ.get('S2S_LOCATION_DIAGNOSTICS') == '1'
+    capture_location = ((postprocess or os.environ.get('S2S_LOCATION_DIAGNOSTICS') == '1')
                         and location_decoder is not None)
+    if postprocess and (redistributor is None or inference_split != 'test'
+                        or n_days != RISK_WINDOWS[-1][1]):
+        raise ValueError('25 mm postprocessing requires the D1–46 redistribution model on validation data')
+    lats = inference_dataset.forecast_lats_region if hasattr(inference_dataset, 'forecast_lats_region') else inference_dataset.forecast_lats
+    lons = inference_dataset.forecast_lons_region if hasattr(inference_dataset, 'forecast_lons_region') else inference_dataset.forecast_lons
+    land_mask = inference_dataset.land_mask
+    if land_mask is not None:
+        land_mask = land_mask.astype(np.float32)
+        if land_mask.shape != (len(lats), len(lons)):
+            from scipy.ndimage import zoom
+            land_mask = (zoom(land_mask, (len(lats)/land_mask.shape[0],
+                                        len(lons)/land_mask.shape[1]), order=0) > .5).astype(np.float32)
+    if postprocess:
+        if land_mask is None:
+            raise ValueError('25 mm postprocessing requires the original land mask')
+        postprocess_land = (land_mask > .5) & china_mask(lats, lons)
+        before_postprocessing = []
     if capture_location:
         if inference_split != 'test':
             raise ValueError('Location diagnostics require the development validation split')
@@ -420,6 +439,18 @@ def main():
 
         # 降水量不能为负
         corrected_mm = np.maximum(corrected_mm, 0.0)
+        if postprocess:
+            # Use the precision and compact anchor that the offline replay read from NC.
+            late = slice(RISK_WINDOWS[0][0], n_days)
+            before = corrected_mm[:n_days].astype(np.float32)
+            before_postprocessing.append(before)
+            anchor = np.full((len(before[late]), postprocess_land.size), np.nan, dtype=np.float32)
+            anchor[:, location_cells] = location_fields['location_anchor'][-1]
+            corrected_mm = before.copy()
+            corrected_mm[late] = apply_25mm_postprocessing(
+                anchor.reshape(before[late].shape), before[late],
+                np.moveaxis(raw_ensemble[late].astype(np.float32), 1, -1),
+                postprocess_land, redistributor.tile_size, RISK_WINDOWS)
         # No heuristic rain gating. Preserve the actual learned deterministic field.
         corrected_members_mm = None
         if getattr(model, 'member_correction_enabled', False):
@@ -686,8 +717,6 @@ def main():
         print("=" * 60 + "\n")
 
     # 获取经纬度
-    lats = inference_dataset.forecast_lats_region if hasattr(inference_dataset, 'forecast_lats_region') else inference_dataset.forecast_lats
-    lons = inference_dataset.forecast_lons_region if hasattr(inference_dataset, 'forecast_lons_region') else inference_dataset.forecast_lons
     print(f"  lats: [{lats.min():.1f}, {lats.max():.1f}]")
     print(f"  lons: [{lons.min():.1f}, {lons.max():.1f}]")
 
@@ -704,6 +733,8 @@ def main():
             status = ('validation_passed' if selection.get('learned_improvement') else 'ensemble_fallback') if selection else 'unselected_checkpoint'
         f.setncattr('selection_status', status)
         f.setncattr('checkpoint_step', int(getattr(config, 'checkpoint_step', -1)))
+        if postprocess:
+            f.setncattr('rainfall_postprocessing', POSTPROCESS_VERSION)
         f.setncattr('strict_validation_passed', int(bool(selection.get('learned_improvement'))))
         f.setncattr('target_schema', getattr(config, 'target_schema', 'legacy_anomaly'))
         f.setncattr('statistical_baseline_enabled', int(bool(
@@ -826,6 +857,11 @@ def main():
 
         forecast_var = f.createVariable('forecast', 'f4', ('time', 'lead_time', 'lat', 'lon'))
         corrected_var = f.createVariable('corrected', 'f4', ('time', 'lead_time', 'lat', 'lon'))
+        if postprocess:
+            previous_var = f.createVariable('corrected_before_25mm_postprocessing', 'f4',
+                                            corrected_var.dimensions, zlib=True, complevel=2)
+            previous_var.units = 'mm/day'
+            previous_var[:] = np.stack(before_postprocessing)
         if g_temperature_forecast is not None:
             temperature_forecast_var = f.createVariable(
                 'temperature_forecast', 'f4', ('time', 'lead_time', 'lat', 'lon'))
@@ -944,19 +980,9 @@ def main():
             risk_threshold_var.units = 'mm accumulated precipitation per lead window'
 
         # 保存陆地掩码（注意分辨率对齐：land_mask可能是原始分辨率(720×1440)，而NC是预报分辨率(121×240)）
-        if inference_dataset.land_mask is not None:
-            lm = inference_dataset.land_mask.astype(np.float32)
-            target_h, target_w = len(lats), len(lons)
-            if lm.shape[0] != target_h or lm.shape[1] != target_w:
-                # 与test目录一致：使用scipy.ndimage.zoom order=0（最近邻）插值
-                from scipy.ndimage import zoom
-                lat_ratio = target_h / lm.shape[0]
-                lon_ratio = target_w / lm.shape[1]
-                lm = zoom(lm, (lat_ratio, lon_ratio), order=0) > 0.5
-                lm = lm.astype(np.float32)
-                print(f"[陆地掩码] 已从 {inference_dataset.land_mask.shape} 插值到 {lm.shape}（scipy zoom order=0）")
+        if land_mask is not None:
             mask_var = f.createVariable('land_mask', 'f4', ('lat', 'lon'))
-            mask_var[:] = lm
+            mask_var[:] = land_mask
 
     print(f"✅ 完成！NC文件已保存到: {output_nc}")
     print(f"\n下一步: 在plot_metrics_by_lead_time.py中使用此NC文件计算global指标")

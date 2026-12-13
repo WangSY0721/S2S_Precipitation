@@ -35,9 +35,13 @@ def main():
     parser.add_argument("--devices", type=int, default=2)
     parser.add_argument("--location-ablation", choices=LOCATION_ABLATIONS,
                         help="Train one location/intensity ablation and infer with its last trained weights")
+    parser.add_argument("--postprocess-25mm", action="store_true",
+                        help="Run validation inference with the 25 mm repair and compare to the existing NC")
     args = parser.parse_args()
     if args.devices < 1:
         parser.error("--devices must be positive")
+    if args.postprocess_25mm and args.stage != "infer":
+        parser.error("--postprocess-25mm requires --stage infer")
     if args.location_ablation:
         if args.stage not in ("all", "model", "train"):
             parser.error("--location-ablation is for fresh training")
@@ -513,8 +517,16 @@ def main():
     ablation = metadata.get('location_ablation')
     checkpoint = run / "models" / metadata.get(
         'inference_checkpoint', 'last_trained.pt' if ablation else 'best_candidate.pt')
-    nc_file = run / "predictions" / "global_corrected.nc"
-    env.update(S2S_MODEL_CHECKPOINT=str(checkpoint), S2S_NC_OUTPUT_DIR=str(nc_file.parent))
+    baseline_nc = run / "predictions" / "global_corrected.nc"
+    nc_file = baseline_nc
+    if args.postprocess_25mm:
+        if not metadata.get('rain_redistribution_enabled'):
+            parser.error("--postprocess-25mm requires a constrained rainfall redistribution run")
+        if not baseline_nc.is_file():
+            raise FileNotFoundError(f'Original prediction required for comparison: {baseline_nc}')
+        nc_file = baseline_nc.parent / "postprocessed_25mm" / baseline_nc.name
+    env.update(S2S_MODEL_CHECKPOINT=str(checkpoint), S2S_NC_OUTPUT_DIR=str(nc_file.parent),
+               S2S_INFERENCE_POSTPROCESS_25MM=str(int(args.postprocess_25mm)))
     if ablation or metadata.get('rain_redistribution_enabled'):
         env.update(S2S_INFERENCE_SPLIT='test', S2S_LOCATION_DIAGNOSTICS='1')
 
@@ -552,6 +564,9 @@ def main():
             execute("infer_multivar.py")
             (Path(pending) / nc_file.name).replace(nc_file)
         env['S2S_NC_OUTPUT_DIR'] = str(nc_file.parent)
+        if args.postprocess_25mm:
+            execute("verify_25mm_inference.py", str(baseline_nc), str(nc_file),
+                    "--output-dir", str(run / "postprocess_25mm_verification"))
     if args.stage in ("all", "plot"):
         if not nc_file.is_file():
             raise FileNotFoundError(nc_file)
