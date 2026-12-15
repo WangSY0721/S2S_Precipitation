@@ -6,19 +6,22 @@
 module load miniforge3/24.1 compilers/cuda/11.8 cudnn/8.4.0.27_cuda11.x
 source activate /home/bingxing2/home/scx7exf/miniconda3/envs/torch118
 
-# 1. 提交单组训练及验证推理，使用 2 张 GPU。
-# 全新目录输出到 results/1，验证推理固定使用第 5000 步权重。
+# 1. 提交训练和配对验证，使用 2 张 GPU。
+# 全新目录输出到 results/1。先重训基础模型到第 5000 步，再冻结它训练逐日 30 mm 分支。
+# 验证用同一份基础和分支权重。两组先应用相同的 25 mm 后处理，再对试验组的 D15–42 做概率差门控换位。
+# D43–46 用基础组雨量。作业自动核对试验组与离线回放的雨量和逐笔换位。
 sbatch submit_model.sh
 
-# 2. 等日志出现 [Complete] model 后，激活环境并生成检验表。
-python verify_rainfall_changes.py
+# 2. 等日志出现 [Complete] model，配对评分和复现核对已经写入 results/1/daily_event_30mm_swap_verification/。
+# 回传这个目录、results/1/models/daily_event_30mm.json、results/1/run.json 和对应 Slurm .out。
+# 失败时回传对应 .out 和 .err。
+# 预测 NC 和模型权重留在服务器。若实际运行编号不是 1，配对回传路径换成日志中的编号。
+# 如果基础权重已生成、后续分支训练或验证中断，可用 sbatch submit_model.sh 1 继续。
 
-# 需要出图时执行。
+# 需要给原基础模型出图时执行。
+python verify_rainfall_changes.py
 python plot_daily_event_diagnostics.py
 sbatch submit_plot.sh 1
-
-# 回传 results/1/rainfall_verification/、results/1/run.json、slurm_s2s_model_*.out。
-# 失败时回传对应 .err。预测 NC 和模型权重保留在服务器。
 
 # 可选：只做 2023-07-29 至 08-01 暴雨个例展示，使用本次验证推理的同一检查点。
 # 等个例作业出现 [Complete] case inference，再运行画图命令。

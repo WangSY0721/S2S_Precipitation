@@ -37,11 +37,20 @@ def main():
                         help="Train one location/intensity ablation and infer with its last trained weights")
     parser.add_argument("--postprocess-25mm", action="store_true",
                         help="Run validation inference with the 25 mm repair and compare to the existing NC")
+    parser.add_argument("--daily-event-30mm", action="store_true",
+                        help="Fit the daily 30 mm head and verify it on/off with the frozen base")
+    parser.add_argument("--probability-swap-30mm", action="store_true",
+                        help="Compare the frozen base with D15–42 probability-gated swaps after the 25 mm repair")
     args = parser.parse_args()
     if args.devices < 1:
         parser.error("--devices must be positive")
     if args.postprocess_25mm and args.stage != "infer":
         parser.error("--postprocess-25mm requires --stage infer")
+    if args.daily_event_30mm and (
+            args.stage not in ("model", "infer") or args.postprocess_25mm or args.location_ablation):
+        parser.error("--daily-event-30mm requires --stage model or infer without other experiments")
+    if args.probability_swap_30mm and not args.daily_event_30mm:
+        parser.error("--probability-swap-30mm requires --daily-event-30mm")
     if args.location_ablation:
         if args.stage not in ("all", "model", "train"):
             parser.error("--location-ablation is for fresh training")
@@ -57,8 +66,10 @@ def main():
     if args.stage in ("all", "model", "train"):
         if args.run is not None:
             parser.error("Training always creates a new run; omit --run")
-        run = allocate_run(ROOT / "results")
         import config_server as effective_config
+        if args.daily_event_30mm and not effective_config.rain_redistribution_enabled:
+            parser.error("--daily-event-30mm requires constrained rainfall redistribution")
+        run = allocate_run(ROOT / "results")
         input_channels = effective_config.model_input_channels
         auxiliary = input_channels in (39, 40, 42, 43, 44, 45)
         metadata = {"run": int(run.name), "input_channels": input_channels,
@@ -276,6 +287,19 @@ def main():
         if effective_config.rain_redistribution_enabled:
             metadata['training_steps'] = effective_config.n_step
             metadata['inference_checkpoint'] = 'last_trained.pt'
+        if args.daily_event_30mm:
+            metadata['daily_event_30mm'] = {
+                'threshold_mm_day': 30,
+                'checkpoint': 'models/daily_event_30mm.pt',
+                'off': 'predictions/daily_event_30mm/off/global_corrected.nc',
+                'on': 'predictions/daily_event_30mm/on/global_corrected.nc',
+                'verification': 'daily_event_30mm_verification',
+            }
+            if args.probability_swap_30mm:
+                metadata['daily_event_30mm'].update(
+                    swap='predictions/daily_event_30mm/swap/global_corrected.nc',
+                    swap_verification='daily_event_30mm_swap_verification',
+                    swap_leads_inclusive=[15, 42])
         metadata['daily_heavy_event_loss_weight'] = effective_config.daily_heavy_event_loss_weight
         metadata['direct_event_amount_adapter_max_mm'] = (
             effective_config.direct_event_amount_adapter_max_mm)
@@ -525,14 +549,26 @@ def main():
         if not baseline_nc.is_file():
             raise FileNotFoundError(f'Original prediction required for comparison: {baseline_nc}')
         nc_file = baseline_nc.parent / "postprocessed_25mm" / baseline_nc.name
+    daily_event = metadata.get('daily_event_30mm') if args.daily_event_30mm else None
+    if args.daily_event_30mm and not daily_event:
+        parser.error("The selected run was not created with --daily-event-30mm")
     env.update(S2S_MODEL_CHECKPOINT=str(checkpoint), S2S_NC_OUTPUT_DIR=str(nc_file.parent),
                S2S_INFERENCE_POSTPROCESS_25MM=str(int(args.postprocess_25mm)))
+    for key in ('S2S_DAILY_EVENT_30MM_CHECKPOINT', 'S2S_DAILY_EVENT_30MM_ENABLED',
+                'S2S_PROBABILITY_SWAP_30MM'):
+        env.pop(key, None)
     if ablation or metadata.get('rain_redistribution_enabled'):
         env.update(S2S_INFERENCE_SPLIT='test', S2S_LOCATION_DIAGNOSTICS='1')
 
-    def execute(*command):
+    def execute(*command, **overrides):
         print("[Run]", sys.executable, *command, flush=True)
-        subprocess.run([sys.executable, *command], cwd=ROOT, env=env, check=True)
+        subprocess.run([sys.executable, *command], cwd=ROOT, env={**env, **overrides}, check=True)
+
+    def infer_to(destination, **overrides):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix='.infer-', dir=destination.parent) as pending:
+            execute("infer_multivar.py", S2S_NC_OUTPUT_DIR=pending, **overrides)
+            (Path(pending) / destination.name).replace(destination)
 
     print(f"[Pipeline] run={run}; channels={metadata['input_channels']}; stage={args.stage}", flush=True)
     if args.stage in ("all", "model", "train"):
@@ -558,12 +594,31 @@ def main():
     if args.stage in ("all", "model", "infer"):
         if not checkpoint.is_file() or not (checkpoint.parent / "normalization_params.npz").is_file():
             raise FileNotFoundError("Training checkpoint/normalization missing")
-        nc_file.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix='.infer-', dir=nc_file.parent) as pending:
-            env['S2S_NC_OUTPUT_DIR'] = pending
-            execute("infer_multivar.py")
-            (Path(pending) / nc_file.name).replace(nc_file)
-        env['S2S_NC_OUTPUT_DIR'] = str(nc_file.parent)
+        if daily_event:
+            event_checkpoint = run / daily_event['checkpoint']
+            if not event_checkpoint.is_file():
+                with TemporaryDirectory(prefix='.daily-event-', dir=checkpoint.parent) as pending:
+                    pending_checkpoint = Path(pending) / event_checkpoint.name
+                    execute("train_daily_event_30mm.py", "--output", str(pending_checkpoint))
+                    pending_checkpoint.with_suffix('.json').replace(event_checkpoint.with_suffix('.json'))
+                    pending_checkpoint.replace(event_checkpoint)
+            if not baseline_nc.is_file():
+                infer_to(baseline_nc)
+            off_nc = run / daily_event['off']
+            enabled_nc = run / daily_event['on']
+            verification = run / daily_event['verification']
+            if args.probability_swap_30mm:
+                enabled_nc = run / daily_event.get('swap', 'predictions/daily_event_30mm/swap/global_corrected.nc')
+                verification = run / daily_event.get('swap_verification', 'daily_event_30mm_swap_verification')
+            inference_options = dict(S2S_INFERENCE_POSTPROCESS_25MM='1',
+                                     S2S_DAILY_EVENT_30MM_CHECKPOINT=str(event_checkpoint))
+            infer_to(off_nc, S2S_DAILY_EVENT_30MM_ENABLED='0', **inference_options)
+            infer_to(enabled_nc, S2S_DAILY_EVENT_30MM_ENABLED='1',
+                     S2S_PROBABILITY_SWAP_30MM=str(int(args.probability_swap_30mm)), **inference_options)
+            execute("verify_daily_event_30mm.py", str(baseline_nc), str(off_nc), str(enabled_nc),
+                    "--output-dir", str(verification))
+        else:
+            infer_to(nc_file)
         if args.postprocess_25mm:
             execute("verify_25mm_inference.py", str(baseline_nc), str(nc_file),
                     "--output-dir", str(run / "postprocess_25mm_verification"))

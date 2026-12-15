@@ -16,8 +16,10 @@ def main():
     model_launcher = (root / "submit_model.sh").read_text(encoding="utf-8-sig")
     infer_launcher = (root / "submit_infer.sh").read_text(encoding="utf-8-sig")
     plot_launcher = (root / "submit_plot.sh").read_text(encoding="utf-8-sig")
-    assert "--stage model" in model_launcher
-    assert '--stage infer --run "$1"' in infer_launcher
+    assert "--stage model --daily-event-30mm --probability-swap-30mm" in model_launcher
+    assert '--stage infer --run "$1" --daily-event-30mm --probability-swap-30mm' in model_launcher
+    assert 'run="$1"\nshift\n' in infer_launcher, "Inference must consume the run number first"
+    assert '--stage infer --run "$run" "$@"' in infer_launcher, "Inference must forward the run and remaining options"
     assert '--stage plot --run "$1"' in plot_launcher
     assert "#SBATCH --gpus=1" in plot_launcher
     assert "--stage infer" not in plot_launcher and "--stage model" not in plot_launcher

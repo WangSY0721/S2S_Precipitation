@@ -21,8 +21,14 @@ if ROOT_DIR not in sys.path:
 import config_server as config
 from modules.lead_adaptive import RISK_QUANTILES, RISK_WINDOWS, RISK_CATEGORY_COUNT
 from modules.deterministic_correction import DeterministicCorrection
+from modules.rain_redistribution import (
+    DAILY_EVENT_CHECKPOINT_VERSION, DailyRainEventHead, checkpoint_sha256,
+)
 from data.china_mask import china_mask
 from data.rainfall_postprocess import POSTPROCESS_VERSION, apply_25mm_postprocessing
+from data.rainfall_swap_30mm import (
+    PAIR_DIGEST_FIELD, PROBABILITY_FIELD, SWAP_VERSION, apply_probability_swaps, swap_digest,
+)
 from data.transposed_collate import precipitation_collate_fn
 from data.load_dataset_multivar import load_multivar_dataset as load_dataset
 from data.temperature_verification import (
@@ -98,12 +104,33 @@ def main():
     inference_dataset = train_dataset if inference_split == "train" else val_dataset
     postprocess = os.environ.get('S2S_INFERENCE_POSTPROCESS_25MM') == '1'
     redistributor = getattr(model, 'rain_redistributor', None)
+    event_path = os.environ.get('S2S_DAILY_EVENT_30MM_CHECKPOINT')
+    event_enabled = os.environ.get('S2S_DAILY_EVENT_30MM_ENABLED') == '1'
+    probability_swap = os.environ.get('S2S_PROBABILITY_SWAP_30MM') == '1'
     location_decoder = redistributor or getattr(model.simple_unet, 'location_intensity', None)
     capture_location = ((postprocess or os.environ.get('S2S_LOCATION_DIAGNOSTICS') == '1')
                         and location_decoder is not None)
     if postprocess and (redistributor is None or inference_split != 'test'
                         or n_days != RISK_WINDOWS[-1][1]):
         raise ValueError('25 mm postprocessing requires the D1–46 redistribution model on validation data')
+    if event_enabled and not event_path:
+        raise ValueError('Daily event inference requires a trained head checkpoint')
+    if probability_swap and not (postprocess and event_enabled):
+        raise ValueError('30 mm swaps require the 25 mm repair and the trained probability head')
+    if event_path:
+        if not postprocess:
+            raise ValueError('Daily event pairing uses the same 25 mm postprocessing in both arms')
+        event_checkpoint = torch.load(event_path, map_location='cpu')
+        event_base_digest = checkpoint_sha256(os.environ['S2S_MODEL_CHECKPOINT'])
+        if (event_checkpoint['format_version'] != DAILY_EVENT_CHECKPOINT_VERSION
+                or event_checkpoint['training']['base_checkpoint_sha256'] != event_base_digest):
+            raise ValueError('Daily event checkpoint does not match the frozen base')
+        event_digest = checkpoint_sha256(event_path)
+        if event_enabled:
+            head = DailyRainEventHead()
+            head.load_state_dict(event_checkpoint['head'], strict=True)
+            redistributor.daily_event_head = head.to(DEVICE).eval()
+            redistributor.daily_event_probability_only = probability_swap
     lats = inference_dataset.forecast_lats_region if hasattr(inference_dataset, 'forecast_lats_region') else inference_dataset.forecast_lats
     lons = inference_dataset.forecast_lons_region if hasattr(inference_dataset, 'forecast_lons_region') else inference_dataset.forecast_lons
     land_mask = inference_dataset.land_mask
@@ -118,6 +145,8 @@ def main():
             raise ValueError('25 mm postprocessing requires the original land mask')
         postprocess_land = (land_mask > .5) & china_mask(lats, lons)
         before_postprocessing = []
+    if probability_swap:
+        swap_digests = []
     if capture_location:
         if inference_split != 'test':
             raise ValueError('Location diagnostics require the development validation split')
@@ -446,11 +475,20 @@ def main():
             before_postprocessing.append(before)
             anchor = np.full((len(before[late]), postprocess_land.size), np.nan, dtype=np.float32)
             anchor[:, location_cells] = location_fields['location_anchor'][-1]
+            anchor = anchor.reshape(before[late].shape)
+            ensemble = np.moveaxis(raw_ensemble[late].astype(np.float32), 1, -1)
             corrected_mm = before.copy()
             corrected_mm[late] = apply_25mm_postprocessing(
-                anchor.reshape(before[late].shape), before[late],
-                np.moveaxis(raw_ensemble[late].astype(np.float32), 1, -1),
-                postprocess_land, redistributor.tile_size, RISK_WINDOWS)
+                anchor, before[late], ensemble, postprocess_land, redistributor.tile_size, RISK_WINDOWS)
+            if probability_swap:
+                probability = np.full((len(before[late]), postprocess_land.size), np.nan, dtype=np.float32)
+                probability[:, location_cells] = location_fields[PROBABILITY_FIELD][-1]
+                valid = postprocess_land & np.isfinite(raw_forecast[late]) & np.isfinite(ensemble).all(axis=-1)
+                corrected_mm[late], pairs = apply_probability_swaps(
+                    corrected_mm[late], anchor, probability.reshape(anchor.shape), valid,
+                    redistributor.tile_size, redistributor.donor_fraction, redistributor.max_gain_mm_day,
+                    RISK_WINDOWS)
+                swap_digests.append(swap_digest(pairs))
         # No heuristic rain gating. Preserve the actual learned deterministic field.
         corrected_members_mm = None
         if getattr(model, 'member_correction_enabled', False):
@@ -735,6 +773,12 @@ def main():
         f.setncattr('checkpoint_step', int(getattr(config, 'checkpoint_step', -1)))
         if postprocess:
             f.setncattr('rainfall_postprocessing', POSTPROCESS_VERSION)
+        if probability_swap:
+            f.setncattr('rainfall_swap_30mm', SWAP_VERSION)
+        if event_path:
+            f.setncattr('daily_event_30mm_enabled', int(event_enabled))
+            f.setncattr('daily_event_30mm_checkpoint_sha256', event_digest)
+            f.setncattr('daily_event_30mm_base_sha256', event_base_digest)
         f.setncattr('strict_validation_passed', int(bool(selection.get('learned_improvement'))))
         f.setncattr('target_schema', getattr(config, 'target_schema', 'legacy_anomaly'))
         f.setncattr('statistical_baseline_enabled', int(bool(
@@ -818,6 +862,8 @@ def main():
         f.createDimension('lead_time', n_days)
         f.createDimension('lat', len(lats))
         f.createDimension('lon', len(lons))
+        if probability_swap:
+            f.createVariable(PAIR_DIGEST_FIELD, 'S64', ('time',))[:] = np.asarray(swap_digests, dtype='S64')
         if capture_location:
             if redistributor is None:
                 f.setncattr('location_correction_gate', float(

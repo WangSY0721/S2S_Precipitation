@@ -1,9 +1,66 @@
 """Move a bounded part of legacy rain within each region and forecast window."""
+from hashlib import sha256
+from typing import NamedTuple
+
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from modules.lead_adaptive import RISK_WINDOWS
+
+DAILY_EVENT_THRESHOLD_MM = 30.0
+DAILY_EVENT_CHECKPOINT_VERSION = 1
+
+
+def checkpoint_sha256(path):
+    digest = sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class RedistributionWindow(NamedTuple):
+    start: int
+    anchor: torch.Tensor
+    ensemble: torch.Tensor
+    upper: torch.Tensor
+    score: torch.Tensor
+    capacity: torch.Tensor
+    land: torch.Tensor
+    off: torch.Tensor
+
+
+class DailyRainEventHead(nn.Module):
+    """Estimate daily 30 mm exceedance and adjust only redistribution priority."""
+
+    def __init__(self):
+        super().__init__()
+        self.net = nn.Sequential(nn.Conv2d(9, 16, 3, padding=1), nn.SiLU(),
+                                 nn.Conv2d(16, 1, 1))
+        nn.init.constant_(self.net[-1].bias, -3.5)
+        self.priority_logit = nn.Parameter(torch.zeros(()))
+
+    def forward(self, window):
+        anchor = window.anchor.flatten(0, 1)
+        ensemble = window.ensemble.flatten(0, 1)
+        members = ensemble[:, 1:]
+        local = [(members >= threshold).float().mean(1, keepdim=True)
+                 for threshold in (25., DAILY_EVENT_THRESHOLD_MM, 50.)]
+        nearby = F.max_pool2d((members >= DAILY_EVENT_THRESHOLD_MM).float(),
+                              3, stride=1, padding=1).mean(1, keepdim=True)
+        amounts = torch.cat((anchor, window.off.flatten(0, 1), ensemble[:, :1],
+                             window.upper.flatten(0, 1)), dim=1)
+        lead = torch.arange(window.start + 1, window.start + 1 + len(window.anchor),
+                            device=anchor.device, dtype=anchor.dtype)
+        lead = (lead[:, None, None, None, None] / RISK_WINDOWS[-1][1]).expand_as(window.anchor)
+        features = torch.cat((amounts.clamp_min(0).log1p() / 4, *local, nearby,
+                              lead.flatten(0, 1)), dim=1)
+        return self.net(features).reshape_as(window.anchor)
+
+    def priority_boost(self, probability):
+        # Keep the perturbation bounded and concentrate it on the higher scores.
+        return 1.5 * self.priority_logit.sigmoid() * probability / (probability + .10)
 
 
 class RainRedistributor(nn.Module):
@@ -19,6 +76,9 @@ class RainRedistributor(nn.Module):
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
         self.diagnostic_windows = None
+        self.daily_event_head = None
+        self.daily_event_probability_only = False
+        self.daily_event_fit_windows = None
 
     def _redistribute(self, anchor, preference, birth_capacity, mask):
         height, width = anchor.shape[-2:]
@@ -42,6 +102,12 @@ class RainRedistributor(nn.Module):
                                  max_gain.clamp_min(self.max_gain_mm_day))
         return anchor + adjustment.reshape(*anchor.shape[:3], height+pad[3],
                                            width+pad[1])[..., :height, :width]
+
+    def route_daily_event(self, window, head):
+        logits = head(window)
+        preference = (window.score + head.priority_boost(logits.sigmoid())).tanh()
+        corrected = self._redistribute(window.anchor, preference, window.capacity, window.land)
+        return corrected, logits, preference
 
     def forward(self, amounts, members, land_mask, original_hw):
         if members.shape[2] != 11 or len(amounts) != RISK_WINDOWS[-1][1]:
@@ -70,8 +136,20 @@ class RainRedistributor(nn.Module):
             features = torch.cat((torch.log1p(anchor)/4, torch.log1p(tp)/4,
                                   torch.log1p(upper)/4, torch.log1p(proposal)/4,
                                   near, torch.full_like(anchor, index/(len(RISK_WINDOWS)-1))), dim=2)
-            preference = self.net(features.flatten(0, 1)).float().tanh().reshape_as(anchor)
-            corrected = self._redistribute(anchor, preference, 0.25*proposal, land)
+            score = self.net(features.flatten(0, 1)).float().reshape_as(anchor)
+            preference = score.tanh()
+            capacity = 0.25*proposal
+            corrected = self._redistribute(anchor, preference, capacity, land)
+            if self.daily_event_fit_windows is not None or self.daily_event_head is not None:
+                window = RedistributionWindow(
+                    start, anchor, ensemble, upper, score, capacity, land, corrected)
+                if self.daily_event_fit_windows is not None:
+                    self.daily_event_fit_windows.append(window)
+                if self.daily_event_head is not None:
+                    if self.daily_event_probability_only:
+                        logits = self.daily_event_head(window)
+                    else:
+                        corrected, logits, preference = self.route_daily_event(window, self.daily_event_head)
             padding = (left, padded_w-w-left, top, padded_h-h-top)
             output.append(amounts[start:stop] + F.pad(corrected-anchor, padding))
             if self.diagnostic_windows is not None:
@@ -81,4 +159,6 @@ class RainRedistributor(nn.Module):
                     'location_score': proposal * preference.exp(),
                     'location_upper_weight': torch.full_like(anchor, self.upper_weight),
                 })
+                if self.daily_event_head is not None:
+                    self.diagnostic_windows[-1]['location_daily_event_probability_30mm'] = logits.sigmoid()
         return torch.cat(output)
