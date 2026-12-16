@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from data_split_policy import (
     TRAIN_START, TRAIN_END, VALIDATION_END, partition_development_samples,
-    require_development_split)
+    require_development_split, warm_season_samples)
 
 
 def sample(start, end=None):
@@ -57,7 +57,8 @@ def main():
         PrecipitationDataset=Dataset, TRAIN_START=TRAIN_START,
         TRAIN_END=TRAIN_END, VALIDATION_END=VALIDATION_END,
         require_development_split=require_development_split,
-        partition_development_samples=partition_development_samples)
+        partition_development_samples=partition_development_samples,
+        warm_season_samples=warm_season_samples)
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
     loader = namespace["load_multivar_dataset"]
     training, evaluation = loader({"data_path": None})

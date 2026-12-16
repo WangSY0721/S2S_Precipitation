@@ -383,7 +383,7 @@ class WeeklyAllocationBackbone(TemporalUNetBackbone):
         return projected, weight
 
     def forward_physical(self, frames, baseline_mm, context=None, land_mask=None,
-                         ensemble_mm=None, risk_thresholds=None):
+                         ensemble_mm=None, risk_thresholds=None, capture_allocation_features=False):
         t, b, _, h, w = frames.shape
         if baseline_mm.shape != (t, b, 1, h, w):
             raise ValueError('Physical baseline must align with forecast leads/batch/grid')
@@ -392,9 +392,14 @@ class WeeklyAllocationBackbone(TemporalUNetBackbone):
         c1, c2, c3, c4, c5 = c
         p5 = self._as_frames(self._daily_temporal(self._as_sequence(p5, t, b)))
         c5 = self._as_frames(self.circulation_temporal(self._as_sequence(c5, t, b)))
-        pd = self.up4(self.up3(self.up2(self.up1(p5, p4), p3), p2), p1)
-        cd = self.circulation_up4(self.circulation_up3(
-            self.circulation_up2(self.circulation_up1(c5, c4), c3), c2), c1)
+        p_mid = self.up3(self.up2(self.up1(p5, p4), p3), p2)
+        pd = self.up4(p_mid, p1)
+        c_mid = self.circulation_up3(self.circulation_up2(self.circulation_up1(c5, c4), c3), c2)
+        cd = self.circulation_up4(c_mid, c1)
+        self.allocation_features_live = (
+            tuple(feature.detach().reshape(t, b, *feature.shape[1:]) for feature in (p_mid, c_mid))
+            if capture_allocation_features else None)
+        del p_mid, c_mid
         if self.conditioned:
             if context is None or context.shape != (t, b, 13, h, w):
                 raise ValueError('Conditioned model requires aligned forecast calendar/grid context')

@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from data_split_policy import split_metadata
+from data_split_policy import HOLDOUT_SPLIT, split_metadata
 
 ROOT = Path(__file__).resolve().parent
 PIPELINE_STAGES = ("all", "model", "train", "infer", "plot")
@@ -41,6 +41,18 @@ def main():
                         help="Fit the daily 30 mm head and verify it on/off with the frozen base")
     parser.add_argument("--probability-swap-30mm", action="store_true",
                         help="Compare the frozen base with D15–42 probability-gated swaps after the 25 mm repair")
+    parser.add_argument("--holdout-2022-2023", action="store_true",
+                        help="Evaluate the previously fitted D15–42 swap configuration on 2022–2023")
+    parser.add_argument("--temporal-allocation", action="store_true",
+                        help="Fit and compare same-day and adjacent-day allocation on an existing base")
+    parser.add_argument("--gridcell-shares", action="store_true",
+                        help="Fit D15–42 daily shares on an existing same-day allocation experiment")
+    parser.add_argument("--temporal-experiment", type=int, default=1,
+                        help="Existing temporal allocation experiment for share experiments")
+    parser.add_argument("--adaptive-concentration", action="store_true",
+                        help="Fit D15–42 adaptive concentration on a frozen grid-cell share experiment")
+    parser.add_argument("--shares-experiment", type=int, default=1,
+                        help="Existing grid-cell share experiment for --adaptive-concentration")
     args = parser.parse_args()
     if args.devices < 1:
         parser.error("--devices must be positive")
@@ -51,6 +63,21 @@ def main():
         parser.error("--daily-event-30mm requires --stage model or infer without other experiments")
     if args.probability_swap_30mm and not args.daily_event_30mm:
         parser.error("--probability-swap-30mm requires --daily-event-30mm")
+    if args.holdout_2022_2023 and (
+            args.stage != 'infer' or args.daily_event_30mm or args.postprocess_25mm or args.location_ablation):
+        parser.error("--holdout-2022-2023 requires --stage infer and its own fixed evaluation configuration")
+    if args.temporal_allocation and (args.stage != 'infer' or args.daily_event_30mm
+                                     or args.holdout_2022_2023 or args.postprocess_25mm or args.location_ablation):
+        parser.error("--temporal-allocation requires --stage infer and its own paired evaluation")
+    if args.gridcell_shares and (args.stage != 'infer' or args.temporal_experiment < 1
+                                or args.daily_event_30mm or args.holdout_2022_2023
+                                or args.postprocess_25mm or args.location_ablation or args.temporal_allocation):
+        parser.error("--gridcell-shares requires --stage infer and a positive temporal experiment number")
+    if args.adaptive_concentration and (args.stage != 'infer'
+            or min(args.temporal_experiment, args.shares_experiment) < 1 or args.gridcell_shares
+            or args.daily_event_30mm or args.holdout_2022_2023 or args.postprocess_25mm
+            or args.location_ablation or args.temporal_allocation):
+        parser.error("--adaptive-concentration requires --stage infer and completed parent experiments")
     if args.location_ablation:
         if args.stage not in ("all", "model", "train"):
             parser.error("--location-ablation is for fresh training")
@@ -549,14 +576,20 @@ def main():
         if not baseline_nc.is_file():
             raise FileNotFoundError(f'Original prediction required for comparison: {baseline_nc}')
         nc_file = baseline_nc.parent / "postprocessed_25mm" / baseline_nc.name
-    daily_event = metadata.get('daily_event_30mm') if args.daily_event_30mm else None
-    if args.daily_event_30mm and not daily_event:
+    daily_event = metadata.get('daily_event_30mm') if args.daily_event_30mm or args.holdout_2022_2023 else None
+    if (args.daily_event_30mm or args.holdout_2022_2023) and not daily_event:
         parser.error("The selected run was not created with --daily-event-30mm")
+    if args.holdout_2022_2023 and daily_event.get('swap_leads_inclusive') != [15, 42]:
+        parser.error("Select the existing run configured for D15–42 probability swaps")
     env.update(S2S_MODEL_CHECKPOINT=str(checkpoint), S2S_NC_OUTPUT_DIR=str(nc_file.parent),
                S2S_INFERENCE_POSTPROCESS_25MM=str(int(args.postprocess_25mm)))
     for key in ('S2S_DAILY_EVENT_30MM_CHECKPOINT', 'S2S_DAILY_EVENT_30MM_ENABLED',
-                'S2S_PROBABILITY_SWAP_30MM'):
+                'S2S_PROBABILITY_SWAP_30MM', 'S2S_TEMPORAL_ALLOCATION_CHECKPOINT',
+                'S2S_TEMPORAL_ALLOCATION_ARM', 'S2S_GRIDCELL_SHARES_CHECKPOINT',
+                'S2S_ADAPTIVE_CONCENTRATION_CHECKPOINT'):
         env.pop(key, None)
+    if env.get('S2S_INFERENCE_SPLIT') == HOLDOUT_SPLIT:
+        env.pop('S2S_INFERENCE_SPLIT')
     if ablation or metadata.get('rain_redistribution_enabled'):
         env.update(S2S_INFERENCE_SPLIT='test', S2S_LOCATION_DIAGNOSTICS='1')
 
@@ -594,7 +627,114 @@ def main():
     if args.stage in ("all", "model", "infer"):
         if not checkpoint.is_file() or not (checkpoint.parent / "normalization_params.npz").is_file():
             raise FileNotFoundError("Training checkpoint/normalization missing")
-        if daily_event:
+        if args.adaptive_concentration:
+            if not metadata.get('rain_redistribution_enabled'):
+                parser.error('--adaptive-concentration requires a constrained rainfall redistribution run')
+            source = run / 'gridcell_shares' / str(args.shares_experiment)
+            temporal = run / 'temporal_allocation' / str(args.temporal_experiment)
+            same_day_weights = temporal / 'models' / 'temporal_allocation.pt'
+            shares_weights = source / 'models' / 'gridcell_shares.pt'
+            original_nc = source / 'predictions' / baseline_nc.name
+            for required in (same_day_weights, shares_weights, original_nc):
+                if not required.is_file():
+                    raise FileNotFoundError(f'Adaptive concentration requires the completed parent experiment: {required}')
+            experiment = allocate_run(run / 'adaptive_concentration')
+            print(f'[Adaptive concentration] source={source}; output={experiment}', flush=True)
+            weights = experiment / 'models' / 'adaptive_concentration.pt'
+            weights.parent.mkdir()
+            with TemporaryDirectory(prefix='.fit-', dir=weights.parent) as pending:
+                temporary_weights = Path(pending) / weights.name
+                execute('train_adaptive_concentration.py', '--same-day', str(same_day_weights),
+                        '--shares', str(shares_weights), '--output', str(temporary_weights))
+                temporary_weights.with_suffix('.json').replace(weights.with_suffix('.json'))
+                temporary_weights.replace(weights)
+            adaptive_nc = experiment / 'predictions' / baseline_nc.name
+            infer_to(adaptive_nc, S2S_INFERENCE_SPLIT='test', S2S_INFERENCE_POSTPROCESS_25MM='1',
+                     S2S_TEMPORAL_ALLOCATION_CHECKPOINT=str(same_day_weights), S2S_TEMPORAL_ALLOCATION_ARM='same_day',
+                     S2S_GRIDCELL_SHARES_CHECKPOINT=str(shares_weights), S2S_ADAPTIVE_CONCENTRATION_CHECKPOINT=str(weights))
+            verification = experiment / 'verification'
+            with TemporaryDirectory(prefix='.verify-', dir=experiment) as pending:
+                report_path = Path(pending) / 'verification'
+                execute('verify_adaptive_concentration.py', str(original_nc), str(adaptive_nc),
+                        '--training', str(weights.with_suffix('.json')), '--output-dir', str(report_path))
+                report_path.replace(verification)
+            print(f'[Complete] adaptive concentration: {verification}', flush=True)
+        elif args.gridcell_shares:
+            if not metadata.get('rain_redistribution_enabled'):
+                parser.error('--gridcell-shares requires a constrained rainfall redistribution run')
+            source = run / 'temporal_allocation' / str(args.temporal_experiment)
+            same_day_weights = source / 'models' / 'temporal_allocation.pt'
+            off_nc = source / 'predictions' / 'off' / baseline_nc.name
+            same_day_nc = source / 'predictions' / 'same_day' / baseline_nc.name
+            for required in (same_day_weights, off_nc, same_day_nc):
+                if not required.is_file():
+                    raise FileNotFoundError(f'Grid-cell shares require the completed temporal experiment: {required}')
+            experiment = allocate_run(run / 'gridcell_shares')
+            print(f'[Grid-cell shares] source={source}; output={experiment}', flush=True)
+            weights = experiment / 'models' / 'gridcell_shares.pt'
+            weights.parent.mkdir()
+            with TemporaryDirectory(prefix='.fit-', dir=weights.parent) as pending:
+                temporary_weights = Path(pending) / weights.name
+                execute('train_gridcell_shares.py', '--same-day', str(same_day_weights), '--output', str(temporary_weights))
+                temporary_weights.with_suffix('.json').replace(weights.with_suffix('.json'))
+                temporary_weights.replace(weights)
+            shares_nc = experiment / 'predictions' / baseline_nc.name
+            infer_to(shares_nc, S2S_INFERENCE_SPLIT='test', S2S_INFERENCE_POSTPROCESS_25MM='1',
+                     S2S_TEMPORAL_ALLOCATION_CHECKPOINT=str(same_day_weights),
+                     S2S_TEMPORAL_ALLOCATION_ARM='same_day', S2S_GRIDCELL_SHARES_CHECKPOINT=str(weights))
+            verification = experiment / 'verification'
+            with TemporaryDirectory(prefix='.verify-', dir=experiment) as pending:
+                report_path = Path(pending) / 'verification'
+                execute('verify_gridcell_shares.py', str(off_nc), str(same_day_nc), str(shares_nc),
+                        '--training', str(weights.with_suffix('.json')), '--output-dir', str(report_path))
+                report_path.replace(verification)
+            print(f'[Complete] grid-cell shares: {verification}', flush=True)
+        elif args.temporal_allocation:
+            if not metadata.get('rain_redistribution_enabled'):
+                parser.error('--temporal-allocation requires an existing constrained rainfall redistribution run')
+            experiment = allocate_run(run / 'temporal_allocation')
+            print(f'[Temporal allocation] base={checkpoint}; output={experiment}', flush=True)
+            weights = experiment / 'models' / 'temporal_allocation.pt'
+            weights.parent.mkdir()
+            with TemporaryDirectory(prefix='.fit-', dir=weights.parent) as pending:
+                temporary_weights = Path(pending) / weights.name
+                execute('train_temporal_allocation.py', '--output', str(temporary_weights))
+                temporary_weights.with_suffix('.json').replace(weights.with_suffix('.json'))
+                temporary_weights.replace(weights)
+            arms = ('off', 'same_day', 'adjacent_day')
+            predictions = [experiment / 'predictions' / arm / baseline_nc.name for arm in arms]
+            for arm, path in zip(arms, predictions):
+                infer_to(path, S2S_INFERENCE_SPLIT='test', S2S_INFERENCE_POSTPROCESS_25MM='1',
+                         S2S_TEMPORAL_ALLOCATION_CHECKPOINT=str(weights), S2S_TEMPORAL_ALLOCATION_ARM=arm)
+            verification = experiment / 'verification'
+            with TemporaryDirectory(prefix='.verify-', dir=experiment) as pending:
+                report_path = Path(pending) / 'verification'
+                execute('verify_temporal_allocation.py', *(str(path) for path in predictions),
+                        '--training', str(weights.with_suffix('.json')), '--output-dir', str(report_path))
+                report_path.replace(verification)
+            print(f'[Complete] temporal allocation: {verification}', flush=True)
+        elif args.holdout_2022_2023:
+            event_checkpoint = run / daily_event['checkpoint']
+            if not event_checkpoint.is_file():
+                raise FileNotFoundError(f'Independent evaluation requires existing weights: {event_checkpoint}')
+            independent = allocate_run(run / HOLDOUT_SPLIT)
+            print(f'[Independent evaluation] output={independent}', flush=True)
+            inference_options = dict(S2S_INFERENCE_SPLIT=HOLDOUT_SPLIT,
+                                     S2S_INFERENCE_POSTPROCESS_25MM='1',
+                                     S2S_DAILY_EVENT_30MM_CHECKPOINT=str(event_checkpoint))
+            off_nc = independent / 'off' / baseline_nc.name
+            swap_nc = independent / 'swap' / baseline_nc.name
+            infer_to(off_nc, S2S_DAILY_EVENT_30MM_ENABLED='0', **inference_options)
+            infer_to(swap_nc, S2S_DAILY_EVENT_30MM_ENABLED='1',
+                     S2S_PROBABILITY_SWAP_30MM='1', **inference_options)
+            verification = independent / 'verification'
+            with TemporaryDirectory(prefix='.verify-', dir=independent) as pending:
+                report_path = Path(pending) / 'verification'
+                execute("verify_holdout_30mm.py", str(off_nc), str(swap_nc),
+                        "--output-dir", str(report_path))
+                report_path.replace(verification)
+            print(f'[Complete] independent 2022-2023: {verification}', flush=True)
+        elif daily_event:
             event_checkpoint = run / daily_event['checkpoint']
             if not event_checkpoint.is_file():
                 with TemporaryDirectory(prefix='.daily-event-', dir=checkpoint.parent) as pending:

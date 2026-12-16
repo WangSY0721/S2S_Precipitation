@@ -50,16 +50,13 @@ def window_losses(logits, routed, off, truth, valid):
     return classification, soft_ts_loss, regret
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path, required=True)
-    args = parser.parse_args()
+def load_frozen_training_data():
     base_path = Path(_checkpoint_path())
     model = load_multivar_model().eval().requires_grad_(False)
     redistributor = model.rain_redistributor
     leads = RISK_WINDOWS[-1][1]
     if redistributor is None or config.forecast_lead_time != leads or config.tp_input_channels != 11:
-        raise ValueError('Daily event training requires the frozen D1–46 model and all 11 EC fields')
+        raise ValueError('Frozen allocation training requires the D1–46 model and all 11 EC fields')
     device = next(model.parameters()).device
     dataset, _ = load_multivar_data(config.data_config)
     allowed, validation = partition_development_samples(dataset.valid_samples)
@@ -69,12 +66,23 @@ def main():
         dataset.forecast_min, dataset.forecast_max = float(norm['forecast_min']), float(norm['forecast_max'])
     china = torch.as_tensor(china_mask(dataset.forecast_lats_region, dataset.forecast_lons_region),
                             device=device)
-    torch.manual_seed(SEED)
-    head = DailyRainEventHead().to(device)
-    optimizer = torch.optim.AdamW(head.parameters(), lr=LEARNING_RATE)
     loader = DataLoader(dataset, batch_size=1, shuffle=True, num_workers=0,
                         generator=torch.Generator().manual_seed(SEED),
                         collate_fn=precipitation_collate_fn)
+    return base_path, model, loader, china
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+    base_path, model, loader, china = load_frozen_training_data()
+    redistributor = model.rain_redistributor
+    leads = RISK_WINDOWS[-1][1]
+    device = china.device
+    torch.manual_seed(SEED)
+    head = DailyRainEventHead().to(device)
+    optimizer = torch.optim.AdamW(head.parameters(), lr=LEARNING_RATE)
     totals = torch.zeros(3, device=device)
     grid_days = positive_days = 0
     for index, batch in enumerate(loader, start=1):

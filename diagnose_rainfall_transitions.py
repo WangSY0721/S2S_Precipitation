@@ -10,7 +10,9 @@ import numpy as np
 from scipy.ndimage import uniform_filter
 
 from data.china_mask import china_mask
-from data_split_policy import VALIDATION_END, VALIDATION_START, require_development_split
+from data_split_policy import (
+    HOLDOUT_END, HOLDOUT_SPLIT, HOLDOUT_START, VALIDATION_END, VALIDATION_START, require_development_split,
+)
 from verify_rainfall_changes import WINDOWS, label, read, scores
 
 ROOT = Path(__file__).resolve().parent
@@ -28,8 +30,16 @@ CASE_COLUMNS = ('threshold_mm_day', 'transition', 'init_date', 'valid_date', 'le
                 'member_count_at_threshold', 'member_fraction_3x3')
 
 
-def input_layout(ds):
-    require_development_split(getattr(ds, 'evaluation_split', ''))
+def input_layout(ds, *, evaluation_split='validation'):
+    label_in_file = getattr(ds, 'evaluation_split', '')
+    if evaluation_split == HOLDOUT_SPLIT:
+        if label_in_file != HOLDOUT_SPLIT:
+            raise ValueError('Expected independent 2022–2023 prediction NetCDF')
+        first_date, last_date = HOLDOUT_START, HOLDOUT_END
+    else:
+        require_development_split(evaluation_split)
+        require_development_split(label_in_file)
+        first_date, last_date = VALIDATION_START, VALIDATION_END
     missing = set(('time', 'lead_time', 'lat', 'lon', 'land_mask', 'forecast', 'truth',
                    'corrected', 'forecast_members', 'location_anchor', 'location_lead',
                    'location_flat_cell')) - ds.variables.keys()
@@ -40,9 +50,9 @@ def input_layout(ds):
     dates = tuple(datetime.strptime(value.decode() if isinstance(value, bytes) else str(value), '%Y%m%d')
                   for value in ds['time'][:])
     if (not dates or len(set(dates)) != len(dates) or any(
-            date.strftime('%Y%m%d') < VALIDATION_START
-            or (date + timedelta(days=45)).strftime('%Y%m%d') > VALIDATION_END for date in dates)):
-        raise ValueError('All initialization and verification dates must lie within 2020–2021')
+            date.strftime('%Y%m%d') < first_date
+            or (date + timedelta(days=45)).strftime('%Y%m%d') > last_date for date in dates)):
+        raise ValueError(f'Initialization and verification dates must lie within {first_date}–{last_date}')
     if not (np.array_equal(ds['lead_time'][:], np.arange(1, 47))
             and np.array_equal(ds['location_lead'][:], LEADS)):
         raise ValueError('Expected D1–46 forecasts and a D15–46 redistribution anchor')

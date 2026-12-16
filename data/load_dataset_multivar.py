@@ -1,5 +1,6 @@
 """严格时间切分的 TP + 大气辅助场 + 可选气候指数加载器。"""
 import os
+import numpy as np
 import torch.distributed as dist
 
 import config_server as config
@@ -7,8 +8,8 @@ from .datasets.precipitation import PrecipitationDataset, build_valid_samples
 from .datasets.multivar_precipitation import MultiVariablePrecipitationDataset
 from data.climate_indices import ClimateIndexReader
 from data_split_policy import (
-    TRAIN_START, TRAIN_END, VALIDATION_END, require_development_split,
-    partition_development_samples)
+    HOLDOUT_END, HOLDOUT_SPLIT, HOLDOUT_START, TRAIN_START, TRAIN_END, VALIDATION_END,
+    partition_development_samples, require_development_split, warm_season_samples)
 
 
 def load_multivar_dataset(data_config, aux_normalization=None,
@@ -25,11 +26,7 @@ def load_multivar_dataset(data_config, aux_normalization=None,
     valid_samples = build_valid_samples(start_date=TRAIN_START, end_date=VALIDATION_END)
     # All five target windows must verify entirely within May--September.
     # This keeps every loss, threshold and score on the same warm-season domain.
-    valid_samples = [sample for sample in valid_samples
-                     if sample["init_date"][4:6] in ("05", "06", "07", "08", "09")
-                     and sample["target_dates"][14][4:6] >= "05"
-                     and sample["target_dates"][45][4:6] <= "09"
-                     and sample["target_dates"][14][:4] == sample["target_dates"][45][:4]]
+    valid_samples = warm_season_samples(valid_samples)
     if not valid_samples:
         raise ValueError("No complete May--September D15--46 forecast samples")
     train_samples, validation_samples = partition_development_samples(valid_samples)
@@ -118,7 +115,7 @@ def load_multivar_dataset(data_config, aux_normalization=None,
     train.evaluation_split = "train"
     val.evaluation_split = "validation"
     print(f"[Split] train=2004-2019 ({len(train)} samples); "
-          f"validation=2020-2021 ({len(val)} samples); 2022-2023 test SEALED")
+          f"validation=2020-2021 ({len(val)} samples); 2022-2023 excluded from development")
     for dataset in (train, val):
         dataset.target_schema = getattr(config, "target_schema", "legacy_anomaly")
     val.forecast_min, val.forecast_max = train.forecast_min, train.forecast_max
@@ -126,3 +123,51 @@ def load_multivar_dataset(data_config, aux_normalization=None,
     if getattr(config, "use_anomaly", False):
         val.clim_forecast, val.clim_truth = train.clim_forecast, train.clim_truth
     return train, val
+
+
+def load_holdout_dataset(data_config, aux_normalization, deterministic_calibration, climate_index_normalization):
+    """Build the frozen 45-channel evaluation dataset with training-period climatology."""
+    if (config.model_input_channels, config.tp_input_channels, config.forecast_lead_time) != (45, 11, 46):
+        raise ValueError("The independent evaluation expects the frozen 45-channel D1–46 model")
+    if aux_normalization is None or climate_index_normalization is None:
+        raise ValueError("The independent evaluation requires checkpoint auxiliary and index statistics")
+
+    samples = warm_season_samples(build_valid_samples(start_date=HOLDOUT_START, end_date=HOLDOUT_END))
+    if not samples or any(not all(HOLDOUT_START <= date <= HOLDOUT_END for date in
+                                  (sample["init_date"], *sample["target_dates"])) for sample in samples):
+        raise ValueError("Independent initialization and target dates must all lie within 2022–2023")
+    if {sample["init_date"][:4] for sample in samples} != {"2022", "2023"}:
+        raise ValueError("Complete forecasts and precipitation observations are required in both independent years")
+    reader = ClimateIndexReader(include_indian_ocean=True)
+    missing = [sample["init_date"] for sample in samples if not reader.has_values_before(sample["init_date"])]
+    if missing:
+        raise ValueError(f"Missing pre-initialization climate index data for independent samples: {missing}")
+
+    training, _ = load_multivar_dataset(
+        data_config, aux_normalization=aux_normalization,
+        deterministic_calibration=deterministic_calibration,
+        climate_index_normalization=climate_index_normalization)
+    evaluation = MultiVariablePrecipitationDataset(
+        samples, mode="test", train_end_date=TRAIN_END,
+        n_tp_members=config.tp_input_channels, region=data_config["region"],
+        lat_range=data_config.get("lat_range"), lon_range=data_config.get("lon_range"),
+        use_land_mask=data_config.get("use_land_mask", True), use_anomaly=training.use_anomaly,
+        anomaly_scale=training.anomaly_scale,
+        aux_normalization=aux_normalization, deterministic_calibration=deterministic_calibration,
+        climate_indices_enabled=True, include_indian_ocean=True,
+        climate_index_normalization=climate_index_normalization)
+    for coordinate in ("forecast_lats_region", "forecast_lons_region", "truth_lats_region", "truth_lons_region"):
+        if getattr(training, coordinate) is None or not np.array_equal(
+                getattr(training, coordinate), getattr(evaluation, coordinate)):
+            raise ValueError(f"Training and independent data grids differ: {coordinate}")
+    if training.land_mask is None:
+        raise ValueError("The independent evaluation requires the training land mask")
+    evaluation.land_mask = training.land_mask.copy()
+    if training.use_anomaly:
+        if not training.clim_forecast or not training.clim_truth:
+            raise ValueError("Training-period climatology is missing")
+        evaluation.clim_forecast, evaluation.clim_truth = training.clim_forecast, training.clim_truth
+    evaluation.target_schema = config.target_schema
+    evaluation.evaluation_split = HOLDOUT_SPLIT
+    print(f"[Independent split] 2022–2023 ({len(evaluation)} samples); using 2004–2019 climatology and mask")
+    return training, evaluation

@@ -1,10 +1,45 @@
 # 上传整个 S2S_Precipitation 文件夹，在服务器进入该文件夹后执行。
 # 使用服务器已有的数据目录和 torch118 环境。
-# 2004–2019 训练，2020–2021 验证。2022–2023 整体继续封存。
+# 2004–2019 训练，2020–2021 研发验证。2022–2023 由独立检验脚本读取。
 
 激活环境
 module load miniforge3/24.1 compilers/cuda/11.8 cudnn/8.4.0.27_cuda11.x
 source activate /home/bingxing2/home/scx7exf/miniconda3/envs/torch118
+
+# 当前实验。保留服务器 results/1，包括 models/、temporal_allocation/1、gridcell_shares/1。
+# 三个编号依次是基础模型、同日组来源实验和格点份额来源实验。训练 D15–42，主看 D15–35。
+sbatch submit_adaptive_concentration.sh 1 1 1
+# 等日志出现 [Complete] adaptive concentration，下载整份 verification/ 和本次 slurm_s2s_adaptive_conc_*.out。
+# 首次路径为 results/1/adaptive_concentration/1/verification/，以日志打印为准。失败时回传对应 .out 和 .err。
+
+# 此前的固定系数诊断。保留已完成的 gridcell_shares/1 预测，在激活 torch118 后运行离线回放。
+python -u replay_share_concentration.py --run 1 --experiment 1
+# 两个编号分别是基础模型运行编号和格点份额实验编号。主看 D15–35，同时汇报 D15–42。
+# 等日志出现 [Complete] share concentration replay，下载整份 verification/。
+# 首次路径为 results/1/gridcell_shares/1/share_concentration_replay/1/verification/，以终端打印为准。
+
+# 此前的格点份额实验。保留服务器 results/1 及其中已完成的 temporal_allocation/1。
+# 使用基础权重、同日组权重和原基础组/同日组的预测 NC。只训练 D15–42 逐日雨量份额，主看 D15–35。
+# 第一个 1 是基础模型运行编号，第二个 1 是已有同日/相邻日配对实验编号。
+sbatch submit_gridcell_shares.sh 1 1
+# 等日志出现 [Complete] grid-cell shares。首次输出为 results/1/gridcell_shares/1/verification/。
+# 下载整个 verification/ 及对应 slurm_s2s_gridcell_shares_<作业号>.out。以日志打印的目录为准。
+# 作业失败时回传同一个作业号的 .out 和 .err。NC 和 .pt 留在服务器。
+
+# 此前的同日/相邻日配对实验。保留服务器 results/1/run.json 和 results/1/models/。
+# 提交配对实验，使用 1 张 GPU。复用基础权重，只训练同日和相邻日两个日雨量分配头。
+# 同一个作业会在 2020–2021 上评估基础组和两个新分配头。三组都应用相同的 25 mm 后处理。
+sbatch submit_temporal_allocation.sh 1
+# 等日志出现 [Complete] temporal allocation。首次输出为 results/1/temporal_allocation/1/verification/。
+# 下载整个 verification/ 及对应 slurm_s2s_temporal_alloc_<作业号>.out。以日志打印的目录为准。
+# 作业失败时回传同一个作业号的 .out 和 .err。NC 和 .pt 留在服务器。
+
+# 继续诊断同日组。读取已有预测 NC，只需在已激活的 torch118 环境下运行。
+python diagnose_weekly_budget_30mm.py --run 1 --experiment 1
+# 下载 results/1/temporal_allocation/1/same_day_weekly_budget_30mm.csv。
+# 若实验编号不同，按上次作业日志修改 --run 和 --experiment。
+
+# 以下命令用于此前的 30 mm 门控换位和独立检验。
 
 # 1. 提交训练和配对验证，使用 2 张 GPU。
 # 全新目录输出到 results/1。先重训基础模型到第 5000 步，再冻结它训练逐日 30 mm 分支。
@@ -17,6 +52,12 @@ sbatch submit_model.sh
 # 失败时回传对应 .out 和 .err。
 # 预测 NC 和模型权重留在服务器。若实际运行编号不是 1，配对回传路径换成日志中的编号。
 # 如果基础权重已生成、后续分支训练或验证中断，可用 sbatch submit_model.sh 1 继续。
+
+# 3. 用现有 results/1 独立检验 2022–2023。保留 run.json 和 models/，上传代码覆盖服务器工程目录。
+sbatch submit_holdout.sh 1
+# 首次结果写入 results/1/holdout_2022_2023/1/verification/。实际检验序号以日志为准。
+# 看到 [Complete] independent 2022-2023 后，回传 verification/ 整个目录和本次 slurm_s2s_holdout_*.out。
+# 如需排查失败，回传对应 .out 和 .err。预报 NC 留在服务器。
 
 # 需要给原基础模型出图时执行。
 python verify_rainfall_changes.py

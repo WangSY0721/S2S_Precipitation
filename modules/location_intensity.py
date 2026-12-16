@@ -66,12 +66,12 @@ class LocationIntensityDecoder(nn.Module):
         return prediction, prediction.sum(0)
 
 
-def daily_heavy_event_loss(amount, truth, mask):
+def daily_heavy_event_loss(amount, truth, mask, thresholds=(25., 50.)):
     """Soft CSI with a positive-event log loss for useful gradients in missed cores."""
     valid = (mask.expand_as(truth) > 0) & torch.isfinite(truth)
     log_amount = torch.log1p(amount.float().clamp_min(0))
     losses = []
-    for threshold in (25., 50.):
+    for threshold in thresholds:
         logits = (log_amount - torch.log1p(log_amount.new_tensor(threshold))) / .25
         forecast = logits.sigmoid() * valid
         event = (truth >= threshold).float() * valid

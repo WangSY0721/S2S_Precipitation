@@ -928,7 +928,9 @@ class DeterministicCorrection(nn.Module):
                         selected_risk_thresholds, frames.shape[-2:])
             amounts, logits = self.simple_unet.forward_physical(
                 encoded, base_mm, context=forecast_context, land_mask=mask,
-                ensemble_mm=ensemble_mm, risk_thresholds=selected_risk_thresholds)
+                ensemble_mm=ensemble_mm, risk_thresholds=selected_risk_thresholds,
+                capture_allocation_features=(self.rain_redistributor is not None
+                                             and self.rain_redistributor.needs_allocation_features))
             amounts = self._apply_amount_bias_correction(
                 amounts, forecast_context, mask)
             if self.direct_event_enabled:
@@ -976,8 +978,11 @@ class DeterministicCorrection(nn.Module):
                 self.simple_unet.window_ensemble_gates_live = torch.ones_like(probabilities)
                 self.simple_unet.window_spread_projection_weight_live = probabilities.new_zeros(())
             if self.rain_redistributor is not None:
+                features = self.simple_unet.allocation_features_live
+                self.simple_unet.allocation_features_live = None
                 redistributed = self.rain_redistributor(
-                    amounts, ensemble_mm, mask, original_hw or frames.shape[-2:])
+                    amounts, ensemble_mm, mask, original_hw or frames.shape[-2:],
+                    decoder_features=features)
                 if apply_redistribution:
                     amounts = redistributed
                 else:

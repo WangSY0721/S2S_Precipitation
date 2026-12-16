@@ -21,8 +21,16 @@ if ROOT_DIR not in sys.path:
 import config_server as config
 from modules.lead_adaptive import RISK_QUANTILES, RISK_WINDOWS, RISK_CATEGORY_COUNT
 from modules.deterministic_correction import DeterministicCorrection
+from modules.adaptive_concentration import (
+    BEFORE_FIELD as ADAPTIVE_BEFORE_FIELD, EXPONENT_FIELD as ADAPTIVE_EXPONENT_FIELD,
+    VERSION as ADAPTIVE_VERSION, AdaptiveConcentrationHead,
+)
+from modules.gridcell_shares import BASELINE_FIELD as SHARES_BASELINE_FIELD
+from modules.gridcell_shares import LEADS as SHARE_LEADS, WINDOWS as SHARE_WINDOWS
+from modules.gridcell_shares import captured_windows, load_frozen_share_head
 from modules.rain_redistribution import (
-    DAILY_EVENT_CHECKPOINT_VERSION, DailyRainEventHead, checkpoint_sha256,
+    ALLOCATION_ARMS, ALLOCATION_CHECKPOINT_VERSION, DAILY_EVENT_CHECKPOINT_VERSION,
+    DailyRainEventHead, TemporalAllocationHead, checkpoint_sha256,
 )
 from data.china_mask import china_mask
 from data.rainfall_postprocess import POSTPROCESS_VERSION, apply_25mm_postprocessing
@@ -31,6 +39,7 @@ from data.rainfall_swap_30mm import (
 )
 from data.transposed_collate import precipitation_collate_fn
 from data.load_dataset_multivar import load_multivar_dataset as load_dataset
+from data_split_policy import HOLDOUT_SPLIT
 from data.temperature_verification import (
     DEFAULT_TEMPERATURE_TRUTH_DIR, kelvin_to_celsius,
     forecast_temperature_valid_dates, temperature_truth_index, truth_temperature)
@@ -95,28 +104,79 @@ def main():
 
     # 加载数据集（全球）
     print("\n[数据] 加载全球数据集...")
-    train_dataset, val_dataset = load_dataset(config.data_config)
-    print(f"  训练集: {len(train_dataset)} 个样本")
-    print(f"  验证集: {len(val_dataset)} 个样本")
     inference_split = os.environ.get("S2S_INFERENCE_SPLIT", "test").strip().lower()
-    if inference_split not in {"train", "test"}:
-        raise ValueError("S2S_INFERENCE_SPLIT must be 'train' or 'test'")
-    inference_dataset = train_dataset if inference_split == "train" else val_dataset
+    if inference_split not in {"train", "test", HOLDOUT_SPLIT}:
+        raise ValueError(f"Invalid inference split: {inference_split}")
+    holdout = inference_split == HOLDOUT_SPLIT
     postprocess = os.environ.get('S2S_INFERENCE_POSTPROCESS_25MM') == '1'
     redistributor = getattr(model, 'rain_redistributor', None)
     event_path = os.environ.get('S2S_DAILY_EVENT_30MM_CHECKPOINT')
     event_enabled = os.environ.get('S2S_DAILY_EVENT_30MM_ENABLED') == '1'
     probability_swap = os.environ.get('S2S_PROBABILITY_SWAP_30MM') == '1'
+    allocation_path = os.environ.get('S2S_TEMPORAL_ALLOCATION_CHECKPOINT')
+    allocation_arm = os.environ.get('S2S_TEMPORAL_ALLOCATION_ARM')
+    shares_path = os.environ.get('S2S_GRIDCELL_SHARES_CHECKPOINT')
+    adaptive_path = os.environ.get('S2S_ADAPTIVE_CONCENTRATION_CHECKPOINT')
+    share_head = None
+    adaptive_head = None
     location_decoder = redistributor or getattr(model.simple_unet, 'location_intensity', None)
     capture_location = ((postprocess or os.environ.get('S2S_LOCATION_DIAGNOSTICS') == '1')
                         and location_decoder is not None)
-    if postprocess and (redistributor is None or inference_split != 'test'
+    if postprocess and (redistributor is None or inference_split == 'train'
                         or n_days != RISK_WINDOWS[-1][1]):
-        raise ValueError('25 mm postprocessing requires the D1–46 redistribution model on validation data')
+        raise ValueError('25 mm postprocessing requires D1–46 redistribution on an evaluation split')
     if event_enabled and not event_path:
         raise ValueError('Daily event inference requires a trained head checkpoint')
     if probability_swap and not (postprocess and event_enabled):
         raise ValueError('30 mm swaps require the 25 mm repair and the trained probability head')
+    if holdout and not (postprocess and event_path and event_enabled == probability_swap):
+        raise ValueError('Independent inference expects either the frozen 25 mm baseline or the frozen swap product')
+    if allocation_path or allocation_arm:
+        if (not allocation_path or allocation_arm not in ('off', *ALLOCATION_ARMS)
+                or redistributor is None or not postprocess or inference_split != 'test'
+                or event_path or event_enabled or probability_swap):
+            raise ValueError('Temporal allocation requires its frozen development evaluation configuration')
+        allocation_checkpoint = torch.load(allocation_path, map_location='cpu')
+        trained = allocation_checkpoint['training']
+        model_path = os.environ['S2S_MODEL_CHECKPOINT']
+        allocation_base_digest = checkpoint_sha256(model_path)
+        allocation_norm_digest = checkpoint_sha256(os.path.join(os.path.dirname(model_path), 'normalization_params.npz'))
+        width = model.simple_unet.base_dim
+        if (allocation_checkpoint['format_version'] != ALLOCATION_CHECKPOINT_VERSION
+                or trained['base_checkpoint_sha256'] != allocation_base_digest
+                or trained['training_normalization_sha256'] != allocation_norm_digest
+                or trained['decoder_base_dim'] != width):
+            raise ValueError('Temporal allocation weights do not match the frozen model and normalization')
+        allocation_digest = checkpoint_sha256(allocation_path)
+        if allocation_arm != 'off':
+            head = TemporalAllocationHead(width, allocation_arm)
+            head.load_state_dict(allocation_checkpoint['heads'][allocation_arm], strict=True)
+            redistributor.temporal_allocation_head = head.to(DEVICE).eval()
+    if shares_path:
+        if not (allocation_path and allocation_arm == 'same_day'):
+            raise ValueError('Grid-cell shares require the repaired same-day physical rainfall product')
+        share_identity = dict(base_checkpoint_sha256=allocation_base_digest,
+                              training_normalization_sha256=allocation_norm_digest,
+                              temporal_allocation_checkpoint_sha256=allocation_digest,
+                              base_checkpoint_step=int(config.checkpoint_step), decoder_base_dim=width)
+        share_head = load_frozen_share_head(shares_path, share_identity, DEVICE)
+        shares_digest = checkpoint_sha256(shares_path)
+        shares_baselines = []
+    if adaptive_path:
+        if share_head is None:
+            raise ValueError('Adaptive concentration requires a frozen grid-cell share checkpoint')
+        adaptive = torch.load(adaptive_path, map_location='cpu')
+        training = adaptive['training']
+        if (adaptive['format_version'] != ADAPTIVE_VERSION
+                or training['training_leads_inclusive'] != list(SHARE_LEADS)
+                or training['gridcell_shares_checkpoint_sha256'] != shares_digest
+                or any(training.get(key) != value for key, value in share_identity.items())):
+            raise ValueError('Adaptive concentration checkpoint does not match the frozen share model')
+        adaptive_head = AdaptiveConcentrationHead()
+        adaptive_head.load_state_dict(adaptive['head'], strict=True)
+        adaptive_head = adaptive_head.to(DEVICE).eval()
+        adaptive_digest = checkpoint_sha256(adaptive_path)
+        adaptive_baselines, adaptive_exponents = [], []
     if event_path:
         if not postprocess:
             raise ValueError('Daily event pairing uses the same 25 mm postprocessing in both arms')
@@ -131,6 +191,13 @@ def main():
             head.load_state_dict(event_checkpoint['head'], strict=True)
             redistributor.daily_event_head = head.to(DEVICE).eval()
             redistributor.daily_event_probability_only = probability_swap
+    if holdout:
+        train_dataset, evaluation_dataset = load_dataset(config.data_config, evaluation_split=HOLDOUT_SPLIT)
+    else:
+        train_dataset, evaluation_dataset = load_dataset(config.data_config)
+    inference_dataset = train_dataset if inference_split == "train" else evaluation_dataset
+    print(f"  训练集: {len(train_dataset)} 个样本")
+    print(f"  评估集: {len(evaluation_dataset)} 个样本")
     lats = inference_dataset.forecast_lats_region if hasattr(inference_dataset, 'forecast_lats_region') else inference_dataset.forecast_lats
     lons = inference_dataset.forecast_lons_region if hasattr(inference_dataset, 'forecast_lons_region') else inference_dataset.forecast_lons
     land_mask = inference_dataset.land_mask
@@ -148,15 +215,16 @@ def main():
     if probability_swap:
         swap_digests = []
     if capture_location:
-        if inference_split != 'test':
-            raise ValueError('Location diagnostics require the development validation split')
+        if inference_split == 'train':
+            raise ValueError('Location diagnostics require an evaluation split')
         location_cells = np.flatnonzero(china_mask(inference_dataset.forecast_lats_region,
                                                  inference_dataset.forecast_lons_region))
         location_fields = {}
     temperature_truth_sources = None
     temperature_dates_by_init = {}
     missing_temperature_truth_dates = []
-    if hasattr(inference_dataset, '_read_field'):
+    export_temperature = not holdout and hasattr(inference_dataset, '_read_field')
+    if export_temperature:
         temperature_dir = os.environ.get(
             'S2S_TEMPERATURE_TRUTH_DIR', DEFAULT_TEMPERATURE_TRUTH_DIR)
         if not os.path.isdir(temperature_dir):
@@ -228,6 +296,8 @@ def main():
     checkpoint_path = os.environ.get("S2S_MODEL_CHECKPOINT", "")
     checkpoint_norm = os.path.join(os.path.dirname(checkpoint_path), "normalization_params.npz")
     norm_params_path = checkpoint_norm if os.path.isfile(checkpoint_norm) else os.path.join(run_dir, "normalization_params.npz")
+    if holdout and not os.path.isfile(checkpoint_norm):
+        raise FileNotFoundError(f'Independent inference requires saved training normalization: {checkpoint_norm}')
     
     if os.path.exists(norm_params_path):
         print(f"[归一化] 从文件加载训练时的归一化参数: {norm_params_path}")
@@ -244,7 +314,11 @@ def main():
         print(f"[归一化] fc_min={fc_min:.4f}, fc_max={fc_max:.4f}")
 
     # 必须在 DataLoader 首次取样前覆盖，保证推理 baseline/输入与训练参数完全一致。
-    for dataset in (train_dataset, val_dataset):
+    if holdout:
+        if not np.allclose([fc_min, fc_max], [model.forecast_min.item(), model.forecast_max.item()]):
+            raise ValueError('Training normalization and frozen model buffers disagree')
+        normalization_digest = checkpoint_sha256(checkpoint_norm)
+    for dataset in (train_dataset, evaluation_dataset):
         dataset.forecast_min = fc_min
         dataset.forecast_max = fc_max
     
@@ -349,6 +423,9 @@ def main():
         # 模型推理
         if capture_location:
             location_decoder.diagnostic_windows = []
+        if share_head is not None:
+            allocation_windows = []
+            redistributor.allocation_fit_windows = allocation_windows
         with torch.no_grad():
             try:
                 residuals = model.sample(forecast, n_days,
@@ -360,6 +437,9 @@ def main():
                 import traceback
                 traceback.print_exc()
                 raise RuntimeError('Inference failed; refusing to publish a silent ensemble fallback') from e
+            finally:
+                if share_head is not None:
+                    redistributor.allocation_fit_windows = None
         if capture_location:
             windows = location_decoder.diagnostic_windows
             location_decoder.diagnostic_windows = None
@@ -480,6 +560,27 @@ def main():
             corrected_mm = before.copy()
             corrected_mm[late] = apply_25mm_postprocessing(
                 anchor, before[late], ensemble, postprocess_land, redistributor.tile_size, RISK_WINDOWS)
+            if share_head is not None:
+                shares_baselines.append(corrected_mm.copy())
+                if adaptive_head is not None:
+                    adaptive_before, sample_powers = corrected_mm.copy(), []
+                with torch.no_grad():
+                    for window, (start, stop) in zip(captured_windows(allocation_windows), SHARE_WINDOWS):
+                        valid = (postprocess_land & np.isfinite(raw_forecast[start:stop])
+                                 & np.isfinite(raw_ensemble[start:stop]).all(axis=1))
+                        baseline = torch.as_tensor(corrected_mm[start:stop, None, None], device=DEVICE)
+                        valid = torch.as_tensor(valid[:, None, None], device=DEVICE)
+                        amount = share_head(window, baseline, valid)
+                        if adaptive_head is not None:
+                            adaptive_before[start:stop] = amount[:, 0, 0].cpu().numpy()
+                            wet = valid.all(dim=0) & (amount.sum(dim=0) > 0.)
+                            amount, power = adaptive_head(amount, window.rain.ensemble, valid)
+                            sample_powers.append(power.masked_fill(~wet, float('nan'))[0, 0].cpu().numpy())
+                        corrected_mm[start:stop] = amount[:, 0, 0].cpu().numpy()
+                if adaptive_head is not None:
+                    adaptive_baselines.append(adaptive_before)
+                    adaptive_exponents.append(np.stack(sample_powers))
+                del window, allocation_windows
             if probability_swap:
                 probability = np.full((len(before[late]), postprocess_land.size), np.nan, dtype=np.float32)
                 probability[:, location_cells] = location_fields[PROBABILITY_FIELD][-1]
@@ -627,7 +728,7 @@ def main():
     # falsely labelled temperature correction.
     g_temperature_forecast = g_temperature_truth = None
     g_temperature_valid_dates = None
-    if hasattr(inference_dataset, '_read_field'):
+    if export_temperature:
         target_lats = inference_dataset.forecast_lats_region
         target_lons = inference_dataset.forecast_lons_region
         missing_temperature_field = np.full(
@@ -779,13 +880,25 @@ def main():
             f.setncattr('daily_event_30mm_enabled', int(event_enabled))
             f.setncattr('daily_event_30mm_checkpoint_sha256', event_digest)
             f.setncattr('daily_event_30mm_base_sha256', event_base_digest)
+        if allocation_path:
+            f.setncattr('temporal_allocation_arm', allocation_arm)
+            f.setncattr('temporal_allocation_checkpoint_sha256', allocation_digest)
+            f.setncattr('temporal_allocation_base_sha256', allocation_base_digest)
+            f.setncattr('training_normalization_sha256', allocation_norm_digest)
+        if shares_path:
+            f.setncattr('gridcell_shares_checkpoint_sha256', shares_digest)
+            f.setncattr('gridcell_shares_leads', np.asarray(SHARE_LEADS, dtype=np.int32))
+        if adaptive_path:
+            f.setncattr('adaptive_concentration_checkpoint_sha256', adaptive_digest)
         f.setncattr('strict_validation_passed', int(bool(selection.get('learned_improvement'))))
         f.setncattr('target_schema', getattr(config, 'target_schema', 'legacy_anomaly'))
         f.setncattr('statistical_baseline_enabled', int(bool(
             getattr(config, 'statistical_baseline_enabled', False))))
-        f.setncattr('evaluation_split', 'validation')
-        f.setncattr('evaluation_period', '2020-2021')
-        f.setncattr('independent_test_2022_2023_sealed', 1)
+        f.setncattr('evaluation_split', HOLDOUT_SPLIT if holdout else 'validation')
+        f.setncattr('evaluation_period', '2022-2023' if holdout else '2020-2021')
+        f.setncattr('independent_test_2022_2023_sealed', int(not holdout))
+        if holdout:
+            f.setncattr('training_normalization_sha256', normalization_digest)
         f.setncattr('model_input_channels', int(getattr(config, 'model_input_channels', 10)))
         f.setncattr('temporal_enabled', int(getattr(config, 'temporal_enabled', False)))
         f.setncattr('weekly_enabled', int(getattr(config, 'weekly_enabled', False)))
@@ -908,6 +1021,19 @@ def main():
                                             corrected_var.dimensions, zlib=True, complevel=2)
             previous_var.units = 'mm/day'
             previous_var[:] = np.stack(before_postprocessing)
+        if shares_path:
+            share_baseline_var = f.createVariable(SHARES_BASELINE_FIELD, 'f4',
+                                                  corrected_var.dimensions, zlib=True, complevel=2)
+            share_baseline_var.units = 'mm/day'
+            share_baseline_var[:] = np.stack(shares_baselines)
+        if adaptive_path:
+            frozen_var = f.createVariable(ADAPTIVE_BEFORE_FIELD, 'f4', corrected_var.dimensions,
+                                          zlib=True, complevel=2)
+            frozen_var.units = 'mm/day'
+            frozen_var[:] = np.stack(adaptive_baselines)
+            f.createDimension('concentration_window', len(SHARE_WINDOWS))
+            dim = ('time', 'concentration_window', 'lat', 'lon')
+            f.createVariable(ADAPTIVE_EXPONENT_FIELD, 'f4', dim, zlib=True, complevel=2)[:] = np.stack(adaptive_exponents)
         if g_temperature_forecast is not None:
             temperature_forecast_var = f.createVariable(
                 'temperature_forecast', 'f4', ('time', 'lead_time', 'lat', 'lon'))

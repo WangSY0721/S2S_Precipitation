@@ -10,6 +10,8 @@ from modules.lead_adaptive import RISK_WINDOWS
 
 DAILY_EVENT_THRESHOLD_MM = 30.0
 DAILY_EVENT_CHECKPOINT_VERSION = 1
+ALLOCATION_CHECKPOINT_VERSION = 1
+ALLOCATION_ARMS = ('same_day', 'adjacent_day')
 
 
 def checkpoint_sha256(path):
@@ -29,6 +31,54 @@ class RedistributionWindow(NamedTuple):
     capacity: torch.Tensor
     land: torch.Tensor
     off: torch.Tensor
+
+
+class AllocationWindow(NamedTuple):
+    rain: RedistributionWindow
+    rain_features: torch.Tensor
+    decoder_features: tuple
+    padded_hw: tuple
+    crop_origin: tuple
+
+
+class TemporalAllocationHead(nn.Module):
+    """Predict a continuous change to the frozen rain allocation score."""
+
+    def __init__(self, base_dim, arm):
+        super().__init__()
+        if arm not in ALLOCATION_ARMS:
+            raise ValueError(f'Unknown temporal allocation arm: {arm}')
+        self.arm = arm
+        self.project = nn.Sequential(nn.Conv2d(4 * base_dim, 12, 1), nn.SiLU())
+        self.spatial = nn.Sequential(nn.Conv2d(36, 12, 3, padding=1), nn.SiLU())
+        self.output = nn.Conv2d(12 + 8, 1, 1)
+        nn.init.zeros_(self.output.weight)
+        nn.init.zeros_(self.output.bias)
+
+    def forward(self, window):
+        start = window.rain.start
+        days, batch, _, height, width = window.rain.anchor.shape
+        stop = start + days
+        precip, circulation = window.decoder_features
+        if self.arm == 'adjacent_day':
+            # Read across budget-window boundaries. Replicate D46 at the forecast edge.
+            leads = torch.arange(start - 1, stop + 1, device=precip.device).clamp(0, len(precip) - 1)
+        else:
+            leads = slice(start, stop)
+        decoded = torch.cat((precip[leads], circulation[leads]), dim=2)
+        projected = self.project(decoded.flatten(0, 1).float()).unflatten(0, (len(decoded), batch))
+        if self.arm == 'adjacent_day':
+            current = projected[1:-1]
+            previous, following = projected[:-2] - current, projected[2:] - current
+        else:
+            current = projected
+            previous = following = torch.zeros_like(current)
+        context = self.spatial(torch.cat((current, previous, following), dim=2).flatten(0, 1))
+        context = F.interpolate(context, size=window.padded_hw, mode='bilinear', align_corners=False)
+        top, left = window.crop_origin
+        context = context[..., top:top + height, left:left + width]
+        features = torch.cat((context, window.rain_features.flatten(0, 1)), dim=1)
+        return self.output(features).reshape_as(window.rain.anchor).tanh()
 
 
 class DailyRainEventHead(nn.Module):
@@ -79,6 +129,12 @@ class RainRedistributor(nn.Module):
         self.daily_event_head = None
         self.daily_event_probability_only = False
         self.daily_event_fit_windows = None
+        self.temporal_allocation_head = None
+        self.allocation_fit_windows = None
+
+    @property
+    def needs_allocation_features(self):
+        return self.temporal_allocation_head is not None or self.allocation_fit_windows is not None
 
     def _redistribute(self, anchor, preference, birth_capacity, mask):
         height, width = anchor.shape[-2:]
@@ -109,9 +165,18 @@ class RainRedistributor(nn.Module):
         corrected = self._redistribute(window.anchor, preference, window.capacity, window.land)
         return corrected, logits, preference
 
-    def forward(self, amounts, members, land_mask, original_hw):
+    def route_allocation(self, window, head):
+        rain = window.rain
+        preference = (rain.score + head(window)).tanh()
+        return self._redistribute(rain.anchor, preference, rain.capacity, rain.land), preference
+
+    def forward(self, amounts, members, land_mask, original_hw, decoder_features=None):
         if members.shape[2] != 11 or len(amounts) != RISK_WINDOWS[-1][1]:
             raise ValueError('Rain redistribution requires 11 EC fields and D1–46')
+        if self.needs_allocation_features and (
+                decoder_features is None or self.daily_event_head is not None
+                or self.daily_event_fit_windows is not None):
+            raise ValueError('Temporal allocation needs decoder features and a dedicated run')
         # The base model is trained with its original losses. The daily event
         # objective updates the redistribution head through a detached anchor.
         amounts = amounts.detach().float()
@@ -140,7 +205,8 @@ class RainRedistributor(nn.Module):
             preference = score.tanh()
             capacity = 0.25*proposal
             corrected = self._redistribute(anchor, preference, capacity, land)
-            if self.daily_event_fit_windows is not None or self.daily_event_head is not None:
+            if (self.needs_allocation_features or self.daily_event_fit_windows is not None
+                    or self.daily_event_head is not None):
                 window = RedistributionWindow(
                     start, anchor, ensemble, upper, score, capacity, land, corrected)
                 if self.daily_event_fit_windows is not None:
@@ -150,6 +216,13 @@ class RainRedistributor(nn.Module):
                         logits = self.daily_event_head(window)
                     else:
                         corrected, logits, preference = self.route_daily_event(window, self.daily_event_head)
+                if self.needs_allocation_features:
+                    allocation = AllocationWindow(window, features, decoder_features,
+                                                  (padded_h, padded_w), (top, left))
+                    if self.allocation_fit_windows is not None:
+                        self.allocation_fit_windows.append(allocation)
+                    if self.temporal_allocation_head is not None:
+                        corrected, preference = self.route_allocation(allocation, self.temporal_allocation_head)
             padding = (left, padded_w-w-left, top, padded_h-h-top)
             output.append(amounts[start:stop] + F.pad(corrected-anchor, padding))
             if self.diagnostic_windows is not None:

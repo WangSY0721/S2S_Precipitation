@@ -6,10 +6,10 @@ import torch
 
 import config_server as config
 import infer_global_correction as inference_engine
-from data.load_dataset_multivar import load_multivar_dataset
+from data.load_dataset_multivar import load_holdout_dataset, load_multivar_dataset
 from data.climate_indices import CLIMATE_INDEX_NAMES, LEGACY_CLIMATE_INDEX_NAMES
 from modules.deterministic_correction import DeterministicCorrection
-from data_split_policy import TRAIN_END, VALIDATION_END
+from data_split_policy import HOLDOUT_SPLIT, TRAIN_END, VALIDATION_END
 
 def _checkpoint_path():
     path = os.environ.get("S2S_MODEL_CHECKPOINT", "")
@@ -134,15 +134,16 @@ def load_multivar_model():
     return model
 
 
-def load_multivar_data(data_config):
-    return load_multivar_dataset(
-        data_config,
-        evaluation_split="validation",
+def load_multivar_data(data_config, evaluation_split="validation"):
+    checkpoint_statistics = dict(
         aux_normalization=getattr(config, "aux_normalization", None),
         deterministic_calibration=getattr(config, "deterministic_calibration", None),
         climate_index_normalization=getattr(
             config, "climate_index_normalization", None),
     )
+    if evaluation_split == HOLDOUT_SPLIT:
+        return load_holdout_dataset(data_config, **checkpoint_statistics)
+    return load_multivar_dataset(data_config, evaluation_split=evaluation_split, **checkpoint_statistics)
 
 
 if __name__ == "__main__":
