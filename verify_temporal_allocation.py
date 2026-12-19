@@ -136,7 +136,8 @@ def collect(datasets, dates, land, tile):
 
 
 def summarize(dates, counts, diagnostics, neighborhood, weekly, *, periods=PERIODS,
-              windows=WINDOWS, sources=SOURCES, contrasts=CONTRASTS, diagnostic_names=DIAGNOSTICS):
+              windows=WINDOWS, sources=SOURCES, contrasts=CONTRASTS, diagnostic_names=DIAGNOSTICS,
+              thresholds=THRESHOLDS):
     groups = {year: np.asarray(sorted((i for i, day in enumerate(dates) if str(day.year) == year),
                                      key=dates.__getitem__)) for year in YEARS[1:]}
     draws, lengths = bootstrap_by_year(dates, groups)
@@ -152,7 +153,7 @@ def summarize(dates, counts, diagnostics, neighborhood, weekly, *, periods=PERIO
         for p, period in enumerate(periods):
             scope = dict(year=year, window=label(*period))
             sampled = counts[:, p][resamples].sum(axis=1)
-            for q, threshold in enumerate(THRESHOLDS):
+            for q, threshold in enumerate(thresholds):
                 score = [metrics(row) for row in daily_total[p, :, q]]
                 group = dict(**scope, threshold_mm_day=threshold)
                 daily.extend(dict(**group, source=source, **record) for source, record in zip(sources, score))

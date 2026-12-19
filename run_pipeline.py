@@ -51,8 +51,10 @@ def main():
                         help="Existing temporal allocation experiment for share experiments")
     parser.add_argument("--adaptive-concentration", action="store_true",
                         help="Fit D15–42 adaptive concentration on a frozen grid-cell share experiment")
+    parser.add_argument("--joint-daily-rain", action="store_true",
+                        help="Fit and verify paired D15–42 daily rain decoders on the frozen same-day forecast")
     parser.add_argument("--shares-experiment", type=int, default=1,
-                        help="Existing grid-cell share experiment for --adaptive-concentration")
+                        help="Existing grid-cell share experiment for concentration or joint daily rain comparisons")
     args = parser.parse_args()
     if args.devices < 1:
         parser.error("--devices must be positive")
@@ -78,6 +80,11 @@ def main():
             or args.daily_event_30mm or args.holdout_2022_2023 or args.postprocess_25mm
             or args.location_ablation or args.temporal_allocation):
         parser.error("--adaptive-concentration requires --stage infer and completed parent experiments")
+    if args.joint_daily_rain and (args.stage != 'infer' or args.run is None or args.run < 1
+            or min(args.temporal_experiment, args.shares_experiment) < 1
+            or args.adaptive_concentration or args.gridcell_shares or args.daily_event_30mm
+            or args.holdout_2022_2023 or args.postprocess_25mm or args.location_ablation or args.temporal_allocation):
+        parser.error("--joint-daily-rain requires --stage infer and completed base, temporal and share runs")
     if args.location_ablation:
         if args.stage not in ("all", "model", "train"):
             parser.error("--location-ablation is for fresh training")
@@ -586,7 +593,7 @@ def main():
     for key in ('S2S_DAILY_EVENT_30MM_CHECKPOINT', 'S2S_DAILY_EVENT_30MM_ENABLED',
                 'S2S_PROBABILITY_SWAP_30MM', 'S2S_TEMPORAL_ALLOCATION_CHECKPOINT',
                 'S2S_TEMPORAL_ALLOCATION_ARM', 'S2S_GRIDCELL_SHARES_CHECKPOINT',
-                'S2S_ADAPTIVE_CONCENTRATION_CHECKPOINT'):
+                'S2S_ADAPTIVE_CONCENTRATION_CHECKPOINT', 'S2S_JOINT_DAILY_RAIN_CHECKPOINT'):
         env.pop(key, None)
     if env.get('S2S_INFERENCE_SPLIT') == HOLDOUT_SPLIT:
         env.pop('S2S_INFERENCE_SPLIT')
@@ -627,7 +634,39 @@ def main():
     if args.stage in ("all", "model", "infer"):
         if not checkpoint.is_file() or not (checkpoint.parent / "normalization_params.npz").is_file():
             raise FileNotFoundError("Training checkpoint/normalization missing")
-        if args.adaptive_concentration:
+        if args.joint_daily_rain:
+            if not metadata.get('rain_redistribution_enabled'):
+                parser.error('--joint-daily-rain requires a constrained rainfall redistribution run')
+            temporal = run / 'temporal_allocation' / str(args.temporal_experiment)
+            shares = run / 'gridcell_shares' / str(args.shares_experiment)
+            same_day_weights = temporal / 'models' / 'temporal_allocation.pt'
+            same_day_nc = temporal / 'predictions' / 'same_day' / baseline_nc.name
+            shares_nc = shares / 'predictions' / baseline_nc.name
+            for required in (same_day_weights, same_day_nc, shares_nc):
+                if not required.is_file():
+                    raise FileNotFoundError(f'Joint daily rain requires the completed reference experiment: {required}')
+            experiment = allocate_run(run / 'joint_daily_rain')
+            print(f'[Joint daily rain] same-day={temporal}; shares={shares}; output={experiment}', flush=True)
+            weights = experiment / 'models' / 'joint_daily_rain.pt'
+            weights.parent.mkdir()
+            with TemporaryDirectory(prefix='.fit-', dir=weights.parent) as pending:
+                temporary_weights = Path(pending) / weights.name
+                execute('train_joint_daily_rain.py', '--same-day', str(same_day_weights),
+                        '--output', str(temporary_weights))
+                temporary_weights.with_suffix('.json').replace(weights.with_suffix('.json'))
+                temporary_weights.replace(weights)
+            prediction = experiment / 'predictions' / baseline_nc.name
+            infer_to(prediction, S2S_INFERENCE_SPLIT='test', S2S_INFERENCE_POSTPROCESS_25MM='1',
+                     S2S_TEMPORAL_ALLOCATION_CHECKPOINT=str(same_day_weights), S2S_TEMPORAL_ALLOCATION_ARM='same_day',
+                     S2S_JOINT_DAILY_RAIN_CHECKPOINT=str(weights))
+            verification = experiment / 'verification'
+            with TemporaryDirectory(prefix='.verify-', dir=experiment) as pending:
+                report_path = Path(pending) / 'verification'
+                execute('verify_joint_daily_rain.py', str(same_day_nc), str(shares_nc), str(prediction),
+                        '--training', str(weights.with_suffix('.json')), '--output-dir', str(report_path))
+                report_path.replace(verification)
+            print(f'[Complete] joint daily rain: {verification}', flush=True)
+        elif args.adaptive_concentration:
             if not metadata.get('rain_redistribution_enabled'):
                 parser.error('--adaptive-concentration requires a constrained rainfall redistribution run')
             source = run / 'gridcell_shares' / str(args.shares_experiment)

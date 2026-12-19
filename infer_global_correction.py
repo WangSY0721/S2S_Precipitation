@@ -28,6 +28,12 @@ from modules.adaptive_concentration import (
 from modules.gridcell_shares import BASELINE_FIELD as SHARES_BASELINE_FIELD
 from modules.gridcell_shares import LEADS as SHARE_LEADS, WINDOWS as SHARE_WINDOWS
 from modules.gridcell_shares import captured_windows, load_frozen_share_head
+from modules.joint_daily_rain import (
+    BASELINE_FIELD as JOINT_BASELINE_FIELD, CONTROL_FIELD as JOINT_CONTROL_FIELD,
+    EXCESS_FIELD as JOINT_EXCESS_FIELD, PROBABILITY_FIELD as JOINT_PROBABILITY_FIELD,
+    LEAD_DIM as JOINT_LEAD_DIM, THRESHOLD_DIM as JOINT_THRESHOLD_DIM,
+    THRESHOLDS as JOINT_THRESHOLDS, load_frozen_decoders,
+)
 from modules.rain_redistribution import (
     ALLOCATION_ARMS, ALLOCATION_CHECKPOINT_VERSION, DAILY_EVENT_CHECKPOINT_VERSION,
     DailyRainEventHead, TemporalAllocationHead, checkpoint_sha256,
@@ -117,8 +123,10 @@ def main():
     allocation_arm = os.environ.get('S2S_TEMPORAL_ALLOCATION_ARM')
     shares_path = os.environ.get('S2S_GRIDCELL_SHARES_CHECKPOINT')
     adaptive_path = os.environ.get('S2S_ADAPTIVE_CONCENTRATION_CHECKPOINT')
+    joint_path = os.environ.get('S2S_JOINT_DAILY_RAIN_CHECKPOINT')
     share_head = None
     adaptive_head = None
+    daily_decoders = None
     location_decoder = redistributor or getattr(model.simple_unet, 'location_intensity', None)
     capture_location = ((postprocess or os.environ.get('S2S_LOCATION_DIAGNOSTICS') == '1')
                         and location_decoder is not None)
@@ -152,13 +160,20 @@ def main():
             head = TemporalAllocationHead(width, allocation_arm)
             head.load_state_dict(allocation_checkpoint['heads'][allocation_arm], strict=True)
             redistributor.temporal_allocation_head = head.to(DEVICE).eval()
-    if shares_path:
+    if shares_path or joint_path:
         if not (allocation_path and allocation_arm == 'same_day'):
-            raise ValueError('Grid-cell shares require the repaired same-day physical rainfall product')
+            raise ValueError('Grid-cell daily decoders require the repaired same-day rainfall product')
         share_identity = dict(base_checkpoint_sha256=allocation_base_digest,
                               training_normalization_sha256=allocation_norm_digest,
                               temporal_allocation_checkpoint_sha256=allocation_digest,
                               base_checkpoint_step=int(config.checkpoint_step), decoder_base_dim=width)
+    if joint_path:
+        if shares_path or adaptive_path:
+            raise ValueError('Joint daily rain inference expects the same-day baseline directly')
+        daily_decoders = load_frozen_decoders(joint_path, share_identity, DEVICE)
+        joint_digest = checkpoint_sha256(joint_path)
+        joint_baselines, joint_controls, joint_probabilities, joint_excesses = [], [], [], []
+    if shares_path:
         share_head = load_frozen_share_head(shares_path, share_identity, DEVICE)
         shares_digest = checkpoint_sha256(shares_path)
         shares_baselines = []
@@ -177,6 +192,7 @@ def main():
         adaptive_head = adaptive_head.to(DEVICE).eval()
         adaptive_digest = checkpoint_sha256(adaptive_path)
         adaptive_baselines, adaptive_exponents = [], []
+    capture_allocation = share_head is not None or daily_decoders is not None
     if event_path:
         if not postprocess:
             raise ValueError('Daily event pairing uses the same 25 mm postprocessing in both arms')
@@ -423,7 +439,7 @@ def main():
         # 模型推理
         if capture_location:
             location_decoder.diagnostic_windows = []
-        if share_head is not None:
+        if capture_allocation:
             allocation_windows = []
             redistributor.allocation_fit_windows = allocation_windows
         with torch.no_grad():
@@ -438,7 +454,7 @@ def main():
                 traceback.print_exc()
                 raise RuntimeError('Inference failed; refusing to publish a silent ensemble fallback') from e
             finally:
-                if share_head is not None:
+                if capture_allocation:
                     redistributor.allocation_fit_windows = None
         if capture_location:
             windows = location_decoder.diagnostic_windows
@@ -580,6 +596,27 @@ def main():
                 if adaptive_head is not None:
                     adaptive_baselines.append(adaptive_before)
                     adaptive_exponents.append(np.stack(sample_powers))
+                del window, allocation_windows
+            if daily_decoders is not None:
+                joint_baselines.append(corrected_mm.copy())
+                control = corrected_mm.copy()
+                probabilities, excesses = [], []
+                with torch.no_grad():
+                    for window, (start, stop) in zip(captured_windows(allocation_windows), SHARE_WINDOWS):
+                        valid = (postprocess_land & np.isfinite(raw_forecast[start:stop])
+                                 & np.isfinite(raw_ensemble[start:stop]).all(axis=1))
+                        baseline = torch.as_tensor(corrected_mm[start:stop, None, None], device=DEVICE)
+                        valid = torch.as_tensor(valid[:, None, None], device=DEVICE)
+                        amount_only, _, _ = daily_decoders[0](window, baseline, valid)
+                        amount, logits, excess = daily_decoders[1](window, baseline, valid)
+                        complete = valid.all(dim=0, keepdim=True)
+                        control[start:stop] = amount_only[:, 0, 0].cpu().numpy()
+                        corrected_mm[start:stop] = amount[:, 0, 0].cpu().numpy()
+                        probabilities.append(logits.sigmoid().masked_fill(~complete, float('nan'))[:, 0].cpu().numpy())
+                        excesses.append(excess.masked_fill(~complete, float('nan'))[:, 0, 0].cpu().numpy())
+                joint_controls.append(control)
+                joint_probabilities.append(np.concatenate(probabilities))
+                joint_excesses.append(np.concatenate(excesses))
                 del window, allocation_windows
             if probability_swap:
                 probability = np.full((len(before[late]), postprocess_land.size), np.nan, dtype=np.float32)
@@ -890,6 +927,8 @@ def main():
             f.setncattr('gridcell_shares_leads', np.asarray(SHARE_LEADS, dtype=np.int32))
         if adaptive_path:
             f.setncattr('adaptive_concentration_checkpoint_sha256', adaptive_digest)
+        if joint_path:
+            f.setncattr('joint_daily_rain_checkpoint_sha256', joint_digest)
         f.setncattr('strict_validation_passed', int(bool(selection.get('learned_improvement'))))
         f.setncattr('target_schema', getattr(config, 'target_schema', 'legacy_anomaly'))
         f.setncattr('statistical_baseline_enabled', int(bool(
@@ -1034,6 +1073,26 @@ def main():
             f.createDimension('concentration_window', len(SHARE_WINDOWS))
             dim = ('time', 'concentration_window', 'lat', 'lon')
             f.createVariable(ADAPTIVE_EXPONENT_FIELD, 'f4', dim, zlib=True, complevel=2)[:] = np.stack(adaptive_exponents)
+        if joint_path:
+            for name, samples in ((JOINT_BASELINE_FIELD, joint_baselines), (JOINT_CONTROL_FIELD, joint_controls)):
+                variable = f.createVariable(name, 'f4', corrected_var.dimensions, zlib=True, complevel=2)
+                variable.units = 'mm/day'
+                variable[:] = np.stack(samples)
+            leads = np.arange(SHARE_LEADS[0], SHARE_LEADS[1] + 1)
+            f.createDimension(JOINT_LEAD_DIM, len(leads))
+            f.createDimension(JOINT_THRESHOLD_DIM, len(JOINT_THRESHOLDS))
+            f.createVariable(JOINT_LEAD_DIM, 'i4', (JOINT_LEAD_DIM,))[:] = leads
+            thresholds = f.createVariable(JOINT_THRESHOLD_DIM, 'i4', (JOINT_THRESHOLD_DIM,))
+            thresholds.units = 'mm/day'
+            thresholds[:] = JOINT_THRESHOLDS
+            dim = ('time', JOINT_LEAD_DIM, JOINT_THRESHOLD_DIM, 'lat', 'lon')
+            probability = f.createVariable(JOINT_PROBABILITY_FIELD, 'f4', dim, zlib=True, complevel=2)
+            probability.units = '1'
+            probability[:] = np.stack(joint_probabilities)
+            dim = ('time', JOINT_LEAD_DIM, 'lat', 'lon')
+            excess = f.createVariable(JOINT_EXCESS_FIELD, 'f4', dim, zlib=True, complevel=2)
+            excess.units = 'mm/day'
+            excess[:] = np.stack(joint_excesses)
         if g_temperature_forecast is not None:
             temperature_forecast_var = f.createVariable(
                 'temperature_forecast', 'f4', ('time', 'lead_time', 'lat', 'lon'))

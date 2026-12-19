@@ -5,6 +5,7 @@ __pycache__/
 
 # 训练、推理和评估产物
 results/
+/verification/
 /daily_event_diagnostics/
 /rainfall_verification/
 /plots/
